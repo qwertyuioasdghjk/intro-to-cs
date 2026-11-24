@@ -30,6 +30,8 @@ class MetadataStoreProtocol(Protocol):
 
     def has_shared_source_fingerprint(self, fingerprint: str) -> bool: ...
 
+    def find_files_by_hash(self, hash_digest: str, algorithm: str) -> list[dict]: ...
+
     def create_shared_space(
         self,
         space_id: str,

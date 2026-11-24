@@ -98,6 +98,8 @@ class TestWebApp(unittest.TestCase):
         self.assertIn(b"loadDashboard", script.data)
         self.assertIn(b"Delete file", script.data)
         self.assertIn(b"method: \"DELETE\"", script.data)
+        self.assertIn(b"Check file hash", page.data)
+        self.assertIn(b"/api/check-hash", script.data)
 
     def test_admin_status_reports_authorization_without_exposing_token(self):
         missing_token = self.client.get("/api/admin/status")
@@ -542,6 +544,37 @@ class TestWebApp(unittest.TestCase):
         audit = self.client.get("/api/audit-log?limit=8")
         self.assertEqual(audit.status_code, 200)
         self.assertGreaterEqual(audit.get_json()["stats"]["total_events"], 2)
+
+    def test_hash_check_finds_only_exact_public_hash_matches(self):
+        stored_content = b"content whose hash should be found"
+        upload = self.client.post(
+            "/api/upload",
+            data={"file": (io.BytesIO(stored_content), "stored.txt")},
+            content_type="multipart/form-data",
+        )
+        self.assertEqual(upload.status_code, 201)
+        stored_cid = upload.get_json()["cid"]
+
+        exact_match = self.client.post(
+            "/api/check-hash",
+            data={"file": (io.BytesIO(stored_content), "local-copy.txt")},
+            content_type="multipart/form-data",
+        )
+        self.assertEqual(exact_match.status_code, 200)
+        self.assertTrue(exact_match.get_json()["matched"])
+        self.assertEqual(exact_match.get_json()["matches"][0]["cid"], stored_cid)
+
+        different_content = self.client.post(
+            "/api/check-hash",
+            data={"file": (io.BytesIO(b"different content"), "other.txt")},
+            content_type="multipart/form-data",
+        )
+        self.assertEqual(different_content.status_code, 200)
+        self.assertFalse(different_content.get_json()["matched"])
+        self.assertEqual(different_content.get_json()["matches"], [])
+
+        missing_file = self.client.post("/api/check-hash")
+        self.assertEqual(missing_file.status_code, 400)
 
     def test_text_upload_accepts_empty_content_and_rejects_invalid_content(self):
         upload = self.client.post("/api/upload/text", json={"content": ""})

@@ -158,6 +158,23 @@
           </article>
         </section>
 
+        <section class="panel hash-check-panel" id="hash-check">
+          <div class="panel-heading">
+            <div>
+              <p class="eyebrow">DATABASE INTEGRITY</p>
+              <h2>Check file hash</h2>
+              <p class="welcome-copy">Compare a local file's exact content hash with public file records in the database.</p>
+            </div>
+          </div>
+          <form id="hash-check-form" class="hash-check-form">
+            <label class="field-label" for="hash-check-file">Choose a file
+              <input id="hash-check-file" name="file" type="file" required>
+            </label>
+            <button class="button button-secondary" id="hash-check-submit" type="submit">Check database hash</button>
+          </form>
+          <div id="hash-check-output" class="hash-check-output" role="status" aria-live="polite"></div>
+        </section>
+
         <section class="panel network-panel" id="network">
           <div class="panel-heading">
             <div><p class="eyebrow">DISTRIBUTED INFRASTRUCTURE</p><h2>Storage network</h2></div>

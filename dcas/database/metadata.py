@@ -102,6 +102,10 @@ class MetadataStore:
             ON files(source_fingerprint)
         """)
         cursor.execute("""
+            CREATE INDEX IF NOT EXISTS idx_files_hash_algorithm
+            ON files(hash_digest, algorithm)
+        """)
+        cursor.execute("""
             CREATE INDEX IF NOT EXISTS idx_audit_cid ON audit_log(cid)
         """)
         cursor.execute("""
@@ -258,6 +262,19 @@ class MetadataStore:
             (fingerprint,),
         ).fetchone()
         return row is not None
+
+    def find_files_by_hash(self, hash_digest: str, algorithm: str) -> list[dict]:
+        """Find public file records with an exact hash and algorithm match."""
+        rows = self.conn.execute(
+            """
+            SELECT cid, filename, hash_digest, algorithm, total_size
+            FROM files
+            WHERE hash_digest = ? AND algorithm = ? AND space_id IS NULL
+            ORDER BY created_at DESC
+            """,
+            (hash_digest, algorithm),
+        ).fetchall()
+        return [dict(row) for row in rows]
 
     def create_shared_space(
         self,

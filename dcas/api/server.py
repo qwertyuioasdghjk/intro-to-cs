@@ -4,6 +4,7 @@ Flask REST API for the Decentralized Content-Addressed Storage system.
 Endpoints:
     GET    /                  Web dashboard
     POST   /api/upload         Upload a file
+    POST   /api/check-hash     Check a file hash against public metadata
     POST   /api/spaces         Create a capability-protected shared space
     GET    /api/spaces/<id>/files       List shared-space files with an access token
     POST   /api/spaces/<id>/files       Upload an encrypted file with write access
@@ -49,6 +50,7 @@ from ..verifier.verifier import IntegrityVerifier
 from ..database.metadata import MetadataStore
 from ..database.mongo_metadata import MongoMetadataStore
 from ..database.protocols import MetadataStoreProtocol
+from ..core.hashing import HashAlgorithm, HashEngine
 from ..storage.encryption import StorageEncryptor, StorageEncryptionError
 from ..storage.por import PairingPoR
 
@@ -818,6 +820,41 @@ def create_app(
         owner = request.args.get("owner")
         files = metadata.list_files(owner=owner)
         return jsonify({"files": files, "count": len(files)})
+
+    @app.route("/api/check-hash", methods=["POST"])
+    def check_file_hash():
+        """Check whether an uploaded file's exact hash exists in public metadata."""
+        if "file" not in request.files:
+            return jsonify({"error": "No file part in request"}), 400
+
+        file = request.files["file"]
+        if not file.filename:
+            return jsonify({"error": "No selected file"}), 400
+
+        file_data = file.read()
+        hashes = {
+            algorithm.value: HashEngine(algorithm).hash_bytes(file_data)
+            for algorithm in HashAlgorithm
+        }
+        matches = []
+        for algorithm, hash_digest in hashes.items():
+            matches.extend(metadata.find_files_by_hash(hash_digest, algorithm))
+
+        metadata.log_event(
+            "HASH_CHECK",
+            filename=file.filename,
+            details=(
+                f"Exact database hash match found for {len(matches)} record(s)"
+                if matches else "No exact database hash match found"
+            ),
+            status="success" if matches else "failure",
+        )
+        return jsonify({
+            "matched": bool(matches),
+            "filename": file.filename,
+            "hashes": hashes,
+            "matches": matches,
+        })
 
     # ── File info ───────────────────────────────────────────────────
 

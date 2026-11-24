@@ -135,6 +135,17 @@ h1 span { color: #7f8e9c; font-weight: 500; }
 
 .content-grid { display: grid; grid-template-columns: minmax(275px, .75fr) minmax(0, 1.45fr); align-items: start; gap: 15px; }
 .panel { min-width: 0; border: 1px solid var(--line); border-radius: 10px; background: var(--paper); box-shadow: var(--shadow); }
+.hash-check-panel { margin-top: 15px; padding: 20px; }
+.hash-check-form { display: flex; align-items: flex-end; gap: 12px; margin-top: 14px; }
+.hash-check-form .field-label { min-width: 0; flex: 1; }
+.hash-check-form input { display: block; width: 100%; margin-top: 6px; font-size: 10px; }
+.hash-check-output:not(:empty) { margin-top: 14px; padding-top: 13px; border-top: 1px solid #edf0f2; }
+.hash-check-result { color: #718093; font-size: 11px; line-height: 1.6; }
+.hash-check-result > strong { color: #148d72; }
+.hash-check-result.no-match > strong { color: #c15f64; }
+.hash-check-result p { margin: 3px 0 8px; }
+.hash-check-record { display: grid; gap: 3px; margin-top: 8px; padding: 9px; border: 1px solid #edf0f2; border-radius: 6px; }
+.hash-check-record > span, .hash-check-result code { overflow-wrap: anywhere; font-family: "DM Mono", monospace; font-size: 9px; }
 .upload-panel { padding: 20px; }
 .files-panel { padding: 20px 0 0; }
 .files-panel > .panel-heading, .files-panel > .panel-bottom { padding-right: 20px; padding-left: 20px; }
@@ -377,6 +388,8 @@ input::placeholder, textarea::placeholder { color: #b4bdc6; }
   .page-footer { flex-direction: column; gap: 7px; }
   .dialog-actions .button-primary { margin-left: 0; }
   .spaces-grid { grid-template-columns: minmax(0, 1fr); }
+  .hash-check-form { align-items: stretch; flex-direction: column; }
+  .hash-check-form .button { align-self: flex-start; }
   .space-card { align-items: flex-start; flex-direction: column; }
   .space-card-actions { justify-content: flex-start; }
   .shared-view { padding: 0 14px; }
@@ -462,6 +475,12 @@ h1 span { color: #be8bdc; }
   background: linear-gradient(145deg, #1a0826, #12051b 75%);
   box-shadow: var(--shadow);
 }
+.hash-check-output:not(:empty), .hash-check-record { border-color: #351943; }
+.hash-check-result { color: #b9a2c6; }
+.hash-check-result > strong { color: #50e8c9; }
+.hash-check-result.no-match > strong { color: #ff8296; }
+.hash-check-record { background: #1b0928; }
+.hash-check-record > strong { color: #e0cde9; }
 .stat-card { border-radius: 9px; }
 .stat-label { color: #c1a8d1; }
 .stat-value { color: #f5eafa; }

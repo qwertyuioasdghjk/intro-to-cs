@@ -25,6 +25,7 @@ class MongoMetadataStore:
         self.files.create_index("cid", unique=True)
         self.files.create_index("space_id")
         self.files.create_index("source_fingerprint")
+        self.files.create_index([("hash_digest", 1), ("algorithm", 1)])
         self.shared_spaces.create_index("space_id", unique=True)
         self.audit_log.create_index([("cid", 1)])
         self.audit_log.create_index([("event_type", 1)])
@@ -138,6 +139,26 @@ class MongoMetadataStore:
             {"space_id": {"$ne": None}, "source_fingerprint": fingerprint},
             {"_id": 1},
         ) is not None
+
+    def find_files_by_hash(self, hash_digest: str, algorithm: str) -> list[dict]:
+        """Find public file records with an exact hash and algorithm match."""
+        projection = {
+            "_id": 1,
+            "cid": 1,
+            "filename": 1,
+            "hash_digest": 1,
+            "algorithm": 1,
+            "total_size": 1,
+        }
+        documents = self.files.find(
+            {
+                "hash_digest": hash_digest,
+                "algorithm": algorithm,
+                "space_id": None,
+            },
+            projection,
+        )
+        return [self._with_string_id(document) for document in documents]
 
     def create_shared_space(
         self,

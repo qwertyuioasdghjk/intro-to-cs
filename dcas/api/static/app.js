@@ -1019,6 +1019,55 @@ $("#clear-search").addEventListener("click", (event) => {
   $("#search-input").value = "";
   renderFiles();
 });
+$("#hash-check-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const file = $("#hash-check-file").files[0];
+  if (!file) {
+    showToast("Choose a file to check.", true);
+    return;
+  }
+
+  const button = $("#hash-check-submit");
+  setLoading(button, true, "Checking…");
+  const output = $("#hash-check-output");
+  output.replaceChildren();
+  try {
+    const formData = new FormData();
+    formData.append("file", file, file.name);
+    const result = await api("/api/check-hash", { method: "POST", body: formData });
+    const display = node("div", `hash-check-result${result.matched ? " match" : " no-match"}`);
+    display.append(
+      node("strong", "", result.matched ? "Exact hash match found" : "No exact hash match"),
+      node(
+        "p",
+        "",
+        result.matched
+          ? `${result.filename} matches ${result.matches.length} public database record${result.matches.length === 1 ? "" : "s"}.`
+          : `No public database record has the same content as ${result.filename}.`
+      )
+    );
+    if (result.matched) {
+      for (const match of result.matches) {
+        const record = node("div", "hash-check-record");
+        record.append(
+          node("strong", "", match.filename || "Unnamed file"),
+          node("span", "", `${match.algorithm}: ${match.hash_digest}`),
+          node("span", "mono", `CID: ${match.cid}`)
+        );
+        display.append(record);
+      }
+    } else {
+      const digest = result.hashes?.sha256;
+      if (digest) display.append(node("code", "mono", `SHA-256: ${digest}`));
+    }
+    output.replaceChildren(display);
+  } catch (error) {
+    output.textContent = `Hash check could not complete: ${error.message}`;
+    showToast(error.message, true);
+  } finally {
+    setLoading(button, false, "Check database hash");
+  }
+});
 $("#refresh-button").addEventListener("click", () => loadDashboard());
 const adminDialog = $("#admin-dialog");
 $("#admin-mode-toggle").addEventListener("click", () => {
