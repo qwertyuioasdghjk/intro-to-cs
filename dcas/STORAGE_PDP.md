@@ -119,9 +119,8 @@ mode enabled.
 Set `DCAS_ADMIN_TOKEN` to a strong secret before exposing administrative
 operations. Node failure/recovery and corruption simulation additionally require
 `DCAS_ENABLE_CHAOS=1`; those routes are disabled by default. Admin requests
-accept `Authorization: Bearer <token>` or `X-Admin-Token`. Public file deletion
-requires the admin token; shared-space file deletion also accepts that space's
-owner token or its write-enabled share token.
+accept `Authorization: Bearer <token>` or `X-Admin-Token`. File deletion
+requires the admin token.
 
 When `DCAS_APP_TOKEN` is configured, every `/api/*` request except
 `/api/health` requires the matching `X-App-Token` header. Failed invite-code
@@ -129,18 +128,20 @@ attempts are counted against the per-IP application-auth rate limit. The
 dashboard itself remains accessible; the desktop client supplies the header
 through its local loopback proxy.
 
-`DCAS_ACCESS_TOKEN` optionally gates shared-space creation and public file/text
-uploads. When set, supply it as `Authorization: Bearer <token>` or
-`X-Access-Token`; otherwise these creation/upload routes remain open. Shared
-space file operations continue to use their existing space-specific bearer
-capabilities.
+`DCAS_ACCESS_TOKEN` optionally gates public file/text uploads. When set, supply
+it as `Authorization: Bearer <token>` or `X-Access-Token`; otherwise these
+upload routes remain open.
+
+Public folders organize references to existing public files. Visitors can
+browse and search them; creating folders, adding files, and removing folders
+requires the admin token. Deleting a folder does not delete its files.
 
 `DCAS_MAX_UPLOAD_MB` sets Flask's maximum request size in MiB (default: 25).
 `DCAS_MAX_STORAGE_MB` sets the global stored-content ceiling in MiB (default:
 1024); uploads that exceed it return HTTP 507. The optional
-`DCAS_GLOBAL_STORAGE_QUOTA_BYTES` and `DCAS_SPACE_STORAGE_QUOTA_BYTES` settings
-can impose lower global or per-space quotas; unset or `0` disables those
-additional quotas. Upload-size and storage-limit errors return JSON.
+`DCAS_GLOBAL_STORAGE_QUOTA_BYTES` setting can impose a lower global quota;
+unset or `0` disables the additional quota. Upload-size and storage-limit
+errors return JSON.
 Storage checks are serialized within one application process; deployments
 sharing storage across multiple processes should coordinate quotas at the
 storage layer.

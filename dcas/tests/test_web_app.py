@@ -51,7 +51,6 @@ class TestWebApp(unittest.TestCase):
                 "DCAS_WRITE_RATE_LIMIT": "30",
                 "DCAS_RATE_LIMIT_LOCALHOST": "1",
                 "DCAS_GLOBAL_STORAGE_QUOTA_BYTES": "0",
-                "DCAS_SPACE_STORAGE_QUOTA_BYTES": "0",
                 "DCAS_RATE_LIMIT_WINDOW_SECONDS": "60",
                 "DCAS_RATE_LIMIT_AUDIT": "30",
                 "DCAS_RATE_LIMIT_CHALLENGE": "60",
@@ -85,8 +84,9 @@ class TestWebApp(unittest.TestCase):
         self.assertEqual(page.headers["X-Content-Type-Options"], "nosniff")
         self.assertIn(b"Distributed files.", page.data)
         self.assertIn(b"Public files", page.data)
-        self.assertIn(b"Private &amp; shared spaces", page.data)
-        self.assertIn(b"Have an access link?", page.data)
+        self.assertIn(b"Public folders", page.data)
+        self.assertNotIn(b"Private &amp; shared spaces", page.data)
+        self.assertNotIn(b"Have an access link?", page.data)
         self.assertIn(b"/static/app.css", page.data)
         self.assertIn(b"/static/app.js", page.data)
 
@@ -98,8 +98,102 @@ class TestWebApp(unittest.TestCase):
         self.assertIn(b"loadDashboard", script.data)
         self.assertIn(b"Delete file", script.data)
         self.assertIn(b"method: \"DELETE\"", script.data)
+        self.assertNotIn(b"/api/spaces", script.data)
         self.assertIn(b"Check file hash", page.data)
         self.assertIn(b"/api/check-hash", script.data)
+
+    def test_public_folders_are_admin_managed_searchable_and_non_destructive(self):
+        denied = self.client.post("/api/folders", json={"name": "Research"})
+        self.assertEqual(denied.status_code, 401)
+
+        created = self.client.post(
+            "/api/folders",
+            headers={"X-Admin-Token": "test-admin-token"},
+            json={"name": "Research Archive", "description": "Open climate data"},
+        )
+        self.assertEqual(created.status_code, 201)
+        folder_id = created.get_json()["folder_id"]
+
+        uploaded = self.client.post(
+            "/api/upload/text",
+            json={"content": "regional climate observations", "filename": "weather-records.csv"},
+        )
+        self.assertEqual(uploaded.status_code, 201)
+        cid = uploaded.get_json()["cid"]
+
+        self.assertEqual(self.client.get("/api/folders").get_json()["count"], 1)
+        unauthorized_add = self.client.post(
+            f"/api/folders/{folder_id}/files",
+            json={"cid": cid},
+        )
+        self.assertEqual(unauthorized_add.status_code, 401)
+        added = self.client.post(
+            f"/api/folders/{folder_id}/files",
+            headers={"X-Admin-Token": "test-admin-token"},
+            json={"cid": cid},
+        )
+        self.assertEqual(added.status_code, 201)
+        duplicate = self.client.post(
+            f"/api/folders/{folder_id}/files",
+            headers={"X-Admin-Token": "test-admin-token"},
+            json={"cid": cid},
+        )
+        self.assertEqual(duplicate.status_code, 409)
+
+        search_by_file = self.client.get("/api/folders?q=weather-records.csv")
+        self.assertEqual(search_by_file.status_code, 200)
+        result = search_by_file.get_json()
+        self.assertEqual(result["count"], 1)
+        self.assertEqual(result["folders"][0]["files"][0]["cid"], cid)
+
+        search_by_folder = self.client.get("/api/folders?q=climate")
+        self.assertEqual(search_by_folder.get_json()["count"], 1)
+        self.assertEqual(self.client.get("/api/folders").get_json()["count"], 1)
+
+        private_manifest = self.app.extensions["dcas"]["network"].store_por_bytes(
+            b"legacy private contents",
+            filename="private.txt",
+        )
+        self.app.extensions["dcas"]["metadata"].store_manifest(
+            private_manifest,
+            owner="shared",
+            space_id="legacy-private-space",
+        )
+        private_cid = private_manifest["cid"]["cid"]
+        private_add = self.client.post(
+            f"/api/folders/{folder_id}/files",
+            headers={"X-Admin-Token": "test-admin-token"},
+            json={"cid": private_cid},
+        )
+        self.assertEqual(private_add.status_code, 404)
+
+        unauthorized_delete = self.client.delete(f"/api/folders/{folder_id}")
+        self.assertEqual(unauthorized_delete.status_code, 401)
+        removed = self.client.delete(
+            f"/api/folders/{folder_id}/files/{cid}",
+            headers={"X-Admin-Token": "test-admin-token"},
+        )
+        self.assertEqual(removed.status_code, 200)
+        self.assertEqual(
+            self.client.get("/api/folders").get_json()["folders"][0]["file_count"],
+            0,
+        )
+        self.assertEqual(
+            self.client.post(
+                f"/api/folders/{folder_id}/files",
+                headers={"X-Admin-Token": "test-admin-token"},
+                json={"cid": cid},
+            ).status_code,
+            201,
+        )
+
+        deleted_folder = self.client.delete(
+            f"/api/folders/{folder_id}",
+            headers={"X-Admin-Token": "test-admin-token"},
+        )
+        self.assertEqual(deleted_folder.status_code, 200)
+        self.assertEqual(self.client.get("/api/file/" + cid).status_code, 200)
+        self.assertEqual(self.client.get("/api/folders").get_json()["count"], 0)
 
     def test_admin_status_reports_authorization_without_exposing_token(self):
         missing_token = self.client.get("/api/admin/status")
@@ -737,25 +831,22 @@ class TestWebApp(unittest.TestCase):
                 app.extensions["dcas"]["network"].cleanup()
             shutil.rmtree(test_dir)
 
-    def test_delete_requires_admin_or_space_write_authorization(self):
-        created = self.client.post(
-            "/api/spaces",
-            json={"name": "Writable space", "allow_upload": True},
+    def test_delete_requires_admin_authorization(self):
+        manifest = self.app.extensions["dcas"]["network"].store_por_bytes(
+            b"private legacy file",
+            filename="private.bin",
         )
-        space = created.get_json()
-        uploaded = self.client.post(
-            f"/api/spaces/{space['space_id']}/files",
-            headers={"Authorization": f"Bearer {space['admin_token']}"},
-            data={"file": (io.BytesIO(b"DCAS1" + b"\x00" * 12 + b"encrypted"), "private.bin")},
-            content_type="multipart/form-data",
+        self.app.extensions["dcas"]["metadata"].store_manifest(
+            manifest,
+            owner="shared",
+            space_id="legacy-space",
         )
-        self.assertEqual(uploaded.status_code, 201)
-        cid = uploaded.get_json()["cid"]
+        cid = manifest["cid"]["cid"]
         self.assertEqual(self.client.delete(f"/api/file/{cid}").status_code, 401)
 
         response = self.client.delete(
             f"/api/file/{cid}",
-            headers={"Authorization": f"Bearer {space['share_token']}"},
+            headers={"X-Admin-Token": "test-admin-token"},
         )
         self.assertEqual(response.status_code, 200)
 
@@ -844,7 +935,7 @@ class TestWebApp(unittest.TestCase):
         )
         self.assertEqual(self.client.get("/api/files").get_json()["count"], 0)
 
-    def test_global_and_per_space_storage_quotas_reject_uploads(self):
+    def test_global_storage_quota_rejects_uploads(self):
         self.app.config["DCAS_GLOBAL_STORAGE_QUOTA_BYTES"] = 4
         public_upload = self.client.post(
             "/api/upload/text",
@@ -853,33 +944,9 @@ class TestWebApp(unittest.TestCase):
         self.assertEqual(public_upload.status_code, 507)
         self.assertEqual(self.client.get("/api/files").get_json()["count"], 0)
 
-        self.app.config["DCAS_GLOBAL_STORAGE_QUOTA_BYTES"] = 0
-        self.app.config["DCAS_SPACE_STORAGE_QUOTA_BYTES"] = 4
-        space = self.client.post("/api/spaces", json={"name": "Small space"}).get_json()
-        response = self.client.post(
-            f"/api/spaces/{space['space_id']}/files",
-            headers={"Authorization": f"Bearer {space['admin_token']}"},
-            data={"file": (io.BytesIO(b"DCAS1" + b"\x00" * 12 + b"encrypted"), "too-large.bin")},
-            content_type="multipart/form-data",
-        )
-        self.assertEqual(response.status_code, 507)
-
-    def test_space_creation_rate_limit_returns_429(self):
+    def test_audit_rate_limit_returns_429(self):
         self.app.config["DCAS_ENABLE_RATE_LIMIT"] = True
         self.app.extensions["dcas_rate_limit_buckets"].clear()
-        self.app.config["DCAS_WRITE_RATE_LIMIT"] = 1
-        self.assertEqual(
-            self.client.post("/api/spaces", json={"name": "First space"}).status_code,
-            201,
-        )
-        limited = self.client.post("/api/spaces", json={"name": "Second space"})
-        self.assertEqual(limited.status_code, 429)
-        self.assertIn("Retry-After", limited.headers)
-        self.assertEqual(
-            limited.get_json(),
-            {"error": "Rate limit exceeded. Try again later."},
-        )
-
         self.app.config["DCAS_RATE_LIMITS"]["audit"] = 1
         self.assertEqual(self.client.get("/api/audit-log").status_code, 200)
         self.assertEqual(self.client.get("/api/audit-log").status_code, 429)
@@ -1004,15 +1071,6 @@ class TestWebApp(unittest.TestCase):
 
     def test_optional_access_token_gates_open_creation_and_upload_routes(self):
         self.app.config["DCAS_ACCESS_TOKEN"] = "test-access-token"
-        denied_space = self.client.post("/api/spaces", json={"name": "Denied"})
-        self.assertEqual(denied_space.status_code, 401)
-        allowed_space = self.client.post(
-            "/api/spaces",
-            headers={"X-Access-Token": "test-access-token"},
-            json={"name": "Allowed"},
-        )
-        self.assertEqual(allowed_space.status_code, 201)
-
         denied_upload = self.client.post(
             "/api/upload/text",
             json={"content": "denied"},
@@ -1255,57 +1313,29 @@ class TestWebApp(unittest.TestCase):
     def test_private_space_events_never_expose_private_metadata(self):
         space_name = "Distinct Private Space Secret"
         private_filename = "distinct-encrypted-filename-secret.dat"
-        created = self.client.post("/api/spaces", json={"name": space_name})
-        self.assertEqual(created.status_code, 201)
-        space = created.get_json()
-        space_id = space["space_id"]
-        admin_headers = {"Authorization": f"Bearer {space['admin_token']}"}
-        share_headers = {"Authorization": f"Bearer {space['share_token']}"}
-
-        uploaded = self.client.post(
-            f"/api/spaces/{space_id}/files",
-            headers=admin_headers,
-            data={
-                "file": (
-                    io.BytesIO(b"DCAS1" + b"\x00" * 12 + b"encrypted"),
-                    private_filename,
-                )
-            },
-            content_type="multipart/form-data",
+        metadata = self.app.extensions["dcas"]["metadata"]
+        network = self.app.extensions["dcas"]["network"]
+        space_id = "legacy-private-space"
+        metadata.create_shared_space(
+            space_id,
+            space_name,
+            "legacy-admin-hash",
+            "legacy-share-hash",
         )
-        self.assertEqual(uploaded.status_code, 201)
-        cid = uploaded.get_json()["cid"]
-
-        self.app.extensions["dcas"]["metadata"].log_event(
+        manifest = network.store_por_bytes(b"private legacy content", filename=private_filename)
+        cid = manifest["cid"]["cid"]
+        metadata.store_manifest(manifest, owner="shared", space_id=space_id)
+        metadata.log_event(
             "LEGACY_PRIVATE_EVENT",
             cid,
             private_filename,
-            f"Legacy record contained {space_name}, {space_id}, and {space['share_token']}",
+            f"Legacy record contained {space_name} and {space_id}",
         )
-        self.client.get(
-            f"/api/spaces/{space_id}/files/{cid}/download",
-            headers=share_headers,
-        )
-        self.client.post(
-            f"/api/spaces/{space_id}/files/{cid}/verify",
-            headers=share_headers,
-        )
-        revoked = self.client.delete(
-            f"/api/spaces/{space_id}/link",
-            headers=admin_headers,
-        )
-        self.assertEqual(revoked.status_code, 200)
-        deleted = self.client.delete(
-            f"/api/spaces/{space_id}",
-            headers=admin_headers,
-        )
-        self.assertEqual(deleted.status_code, 200)
-
-        self.app.extensions["dcas"]["metadata"].log_event(
+        metadata.log_event(
             "ORPHANED_LEGACY_PRIVATE_EVENT",
             cid,
             private_filename,
-            f"Old record contained {space_name}, {space_id}, and {space['share_token']}",
+            f"Old record contained {space_name}, {space_id}, and legacy share credentials",
         )
         events = self.client.get("/api/events")
         self.assertEqual(events.status_code, 200)
@@ -1314,11 +1344,10 @@ class TestWebApp(unittest.TestCase):
             space_name,
             space_id,
             private_filename,
-            space["admin_token"],
-            space["share_token"],
             cid,
         ):
             self.assertNotIn(private_value, serialized_events)
+        self.assertEqual(self.client.get("/api/file/" + cid).status_code, 404)
 
     def test_api_checks_pairing_por_node_possession(self):
         uploaded = self.client.post(
@@ -1373,290 +1402,35 @@ class TestWebApp(unittest.TestCase):
         self.assertEqual(small_default.status_code, 200)
         self.assertEqual(small_default.get_json()["status"], "PASSED")
 
-    def test_shared_space_is_encrypted_and_access_is_revocable(self):
-        self.assertEqual(self.client.get("/share/example").status_code, 200)
-        created = self.client.post("/api/spaces", json={"name": "Research group"})
-        self.assertEqual(created.status_code, 201)
-        self.assertEqual(created.headers["Cache-Control"], "no-store")
-        space = created.get_json()
-        space_id = space["space_id"]
-        admin_headers = {"Authorization": f"Bearer {space['admin_token']}"}
-        reader_headers = {"Authorization": f"Bearer {space['share_token']}"}
-
-        self.assertEqual(self.client.get(f"/api/spaces/{space_id}/files").status_code, 404)
-        reader_upload = self.client.post(
-            f"/api/spaces/{space_id}/files",
-            headers=reader_headers,
-            data={"file": (io.BytesIO(b"DCAS1encrypted"), "private.txt")},
-            content_type="multipart/form-data",
-        )
-        self.assertEqual(reader_upload.status_code, 404)
-
-        plain_upload = self.client.post(
-            f"/api/spaces/{space_id}/files",
-            headers=admin_headers,
-            data={"file": (io.BytesIO(b"not encrypted"), "private.txt")},
-            content_type="multipart/form-data",
-        )
-        self.assertEqual(plain_upload.status_code, 400)
-
-        ciphertext = b"DCAS1" + b"\x00" * 12 + b"encrypted"
-        encrypted_upload = self.client.post(
-            f"/api/spaces/{space_id}/files",
-            headers=admin_headers,
-            data={"file": (io.BytesIO(ciphertext), "private.txt")},
-            content_type="multipart/form-data",
-        )
-        self.assertEqual(encrypted_upload.status_code, 201)
-        cid = encrypted_upload.get_json()["cid"]
-
-        components = self.app.extensions["dcas"]
-        manifest = components["metadata"].get_manifest(cid)
-        stored_envelope = components["network"].retrieve_file(manifest)
-        if stored_envelope is None:
-            self.fail("Shared upload was not retrievable from the network")
-        self.assertTrue(stored_envelope.startswith(b"DCAS-STORE-1:"))
-        self.assertEqual(components["storage_encryptor"].decrypt(stored_envelope), ciphertext)
-        chunk_hash = manifest["placements"][0]["chunk_hash"]
-        stored_nodes = [
-            node for node in components["network"].nodes if node.has_chunk(chunk_hash)
+    def test_shared_space_routes_are_removed(self):
+        requests = [
+            ("GET", "/share/example"),
+            ("POST", "/api/spaces"),
+            ("GET", "/api/spaces/example/files"),
+            ("POST", "/api/spaces/example/files"),
+            ("GET", "/api/spaces/example/files/cid/download"),
+            ("POST", "/api/spaces/example/files/cid/verify"),
+            ("POST", "/api/spaces/example/link/rotate"),
+            ("DELETE", "/api/spaces/example/link"),
+            ("DELETE", "/api/spaces/example"),
         ]
-        self.assertTrue(stored_nodes)
-        for node in stored_nodes:
-            self.assertNotEqual(node.retrieve_chunk(chunk_hash), ciphertext)
+        for method, path in requests:
+            with self.subTest(method=method, path=path):
+                response = self.client.open(path, method=method, json={})
+                self.assertEqual(response.status_code, 404)
 
-        reader_list = self.client.get(f"/api/spaces/{space_id}/files", headers=reader_headers)
-        self.assertEqual(reader_list.status_code, 200)
-        self.assertEqual(reader_list.get_json()["count"], 1)
-        self.assertFalse(reader_list.get_json()["can_upload"])
-        self.assertNotIn(cid, [item["cid"] for item in self.client.get("/api/files").get_json()["files"]])
-        self.assertEqual(self.client.get(f"/api/file/{cid}").status_code, 404)
-        self.assertEqual(self.client.get(f"/api/download/{cid}").status_code, 404)
-        self.assertEqual(self.client.post(f"/api/verify/{cid}").status_code, 404)
-        self.assertEqual(
-            self.client.post(f"/api/verify/{cid}/nodes/node-000").status_code,
-            404,
-        )
-        self.assertEqual(self.client.get(f"/api/search?q=private").get_json()["count"], 0)
-        public_upload = self.client.post(
-            "/api/upload",
-            data={"file": (io.BytesIO(ciphertext), "public-copy.txt")},
-            content_type="multipart/form-data",
-        )
-        self.assertEqual(public_upload.status_code, 409)
-        self.assertEqual(self.app.extensions["dcas"]["metadata"].get_file_info(cid)["space_id"], space_id)
-        self.assertEqual(
-            self.client.get(f"/api/audit-log?cid={cid}").get_json()["logs"],
-            [],
-        )
-        shared_download = self.client.get(
-            f"/api/spaces/{space_id}/files/{cid}/download",
-            headers=reader_headers,
-        )
-        self.assertEqual(shared_download.data, ciphertext)
-        self.assertTrue(
-            shared_download.headers["Content-Disposition"].startswith(
-                "attachment; filename="
-            )
-        )
-        self.assertEqual(
-            shared_download.headers["X-Content-Type-Options"],
-            "nosniff",
-        )
-        verification = self.client.post(
-            f"/api/spaces/{space_id}/files/{cid}/verify",
-            headers=reader_headers,
-        )
-        self.assertEqual(verification.get_json()["status"], "PASSED")
-
-        rotated = self.client.post(
-            f"/api/spaces/{space_id}/link/rotate",
-            headers=admin_headers,
-        ).get_json()
-        self.assertEqual(self.client.get(f"/api/spaces/{space_id}/files", headers=reader_headers).status_code, 404)
-        new_reader_headers = {"Authorization": f"Bearer {rotated['share_token']}"}
-        self.assertEqual(self.client.get(f"/api/spaces/{space_id}/files", headers=new_reader_headers).status_code, 200)
-
-        self.assertEqual(self.client.delete(f"/api/spaces/{space_id}/link", headers=admin_headers).status_code, 200)
-        self.assertEqual(self.client.get(f"/api/spaces/{space_id}/files", headers=new_reader_headers).status_code, 404)
-
-    def test_shared_space_delete_rejects_missing_and_share_tokens(self):
-        created = self.client.post("/api/spaces", json={"name": "Protected space"})
-        space = created.get_json()
-        space_id = space["space_id"]
-        expected = {"error": "Shared space not found or owner access required"}
-
-        missing_token = self.client.delete(f"/api/spaces/{space_id}")
-        wrong_token = self.client.delete(
-            f"/api/spaces/{space_id}",
-            headers={"Authorization": "Bearer wrong-token"},
-        )
-        share_token = self.client.delete(
-            f"/api/spaces/{space_id}",
-            headers={"Authorization": f"Bearer {space['share_token']}"},
-        )
-        self.assertEqual(missing_token.status_code, 404)
-        self.assertEqual(missing_token.get_json(), expected)
-        self.assertEqual(wrong_token.status_code, 404)
-        self.assertEqual(wrong_token.get_json(), expected)
-        self.assertEqual(share_token.status_code, 404)
-        self.assertEqual(share_token.get_json(), expected)
-        self.assertEqual(
-            self.client.get(
-                f"/api/spaces/{space_id}/files",
-                headers={"Authorization": f"Bearer {space['admin_token']}"},
-            ).status_code,
-            200,
-        )
-
-    def test_shared_space_can_be_deleted_by_global_admin(self):
-        space = self.client.post(
-            "/api/spaces",
-            json={"name": "Global-admin deletion"},
-        ).get_json()
-        space_id = space["space_id"]
-
-        response = self.client.delete(
-            f"/api/spaces/{space_id}",
-            headers={"X-Admin-Token": "test-admin-token"},
-        )
-
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(
-            response.get_json(),
-            {"space_id": space_id, "deleted_files": 0},
-        )
-        self.assertIsNone(self.app.extensions["dcas"]["metadata"].get_shared_space(space_id))
-        self.assertEqual(
-            self.client.get(
-                f"/api/spaces/{space_id}/files",
-                headers={"Authorization": f"Bearer {space['admin_token']}"},
-            ).status_code,
-            404,
-        )
-
-    def test_shared_space_delete_cascades_and_preserves_referenced_chunks(self):
-        space = self.client.post(
-            "/api/spaces",
-            json={"name": "Cascade deletion"},
-        ).get_json()
-        space_id = space["space_id"]
-        metadata = self.app.extensions["dcas"]["metadata"]
-        network = self.app.extensions["dcas"]["network"]
-
-        referenced_manifest = network.store_por_bytes(
-            b"shared chunk content",
-            filename="referenced.bin",
-        )
-        metadata.store_manifest(
-            referenced_manifest,
-            owner="shared",
-            space_id=space_id,
-        )
-
-        unreferenced_manifest = network.store_por_bytes(
-            b"space-only chunk content",
-            filename="unreferenced.bin",
-        )
-        metadata.store_manifest(
-            unreferenced_manifest,
-            owner="shared",
-            space_id=space_id,
-        )
-
-        public_reference_manifest = copy.deepcopy(referenced_manifest)
-        public_reference_manifest["cid"]["cid"] = f"public-reference-{space_id}"
-        public_reference_manifest["filename"] = "public-reference.bin"
-        metadata.store_manifest(public_reference_manifest, owner="system")
-
-        referenced_hashes = {
-            placement["chunk_hash"]
-            for placement in referenced_manifest["placements"]
-        }
-        unreferenced_hashes = {
-            placement["chunk_hash"]
-            for placement in unreferenced_manifest["placements"]
-        }
-        self.assertTrue(
-            all(
-                any(node.has_chunk(chunk_hash) for node in network.nodes)
-                for chunk_hash in referenced_hashes | unreferenced_hashes
-            )
-        )
-
-        response = self.client.delete(
-            f"/api/spaces/{space_id}",
-            headers={"Authorization": f"Bearer {space['admin_token']}"},
-        )
-
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(
-            response.get_json(),
-            {"space_id": space_id, "deleted_files": 2},
-        )
-        self.assertIsNone(metadata.get_shared_space(space_id))
-        self.assertIsNone(metadata.get_file_info(referenced_manifest["cid"]["cid"]))
-        self.assertIsNone(metadata.get_file_info(unreferenced_manifest["cid"]["cid"]))
-        self.assertIsNotNone(metadata.get_file_info(public_reference_manifest["cid"]["cid"]))
-        self.assertTrue(
-            all(
-                any(node.has_chunk(chunk_hash) for node in network.nodes)
-                for chunk_hash in referenced_hashes
-            )
-        )
-        self.assertTrue(
-            all(
-                not any(node.has_chunk(chunk_hash) for node in network.nodes)
-                for chunk_hash in unreferenced_hashes
-            )
-        )
-        self.assertEqual(
-            self.client.get(
-                f"/api/spaces/{space_id}/files",
-                headers={"Authorization": f"Bearer {space['admin_token']}"},
-            ).status_code,
-            404,
-        )
-        self.assertEqual(
-            len(metadata.get_audit_log(event_type="SPACE_DELETE")),
-            1,
-        )
-
-    def test_shared_space_owner_can_enable_link_uploads(self):
-        created = self.client.post(
-            "/api/spaces",
-            json={"name": "Collaborative space", "allow_upload": True},
-        )
-        self.assertEqual(created.status_code, 201)
-        space = created.get_json()
-        space_id = space["space_id"]
-        reader_headers = {"Authorization": f"Bearer {space['share_token']}"}
-
-        listing = self.client.get(f"/api/spaces/{space_id}/files", headers=reader_headers)
-        self.assertTrue(listing.get_json()["can_upload"])
-        upload = self.client.post(
-            f"/api/spaces/{space_id}/files",
-            headers=reader_headers,
-            data={"file": (io.BytesIO(b"DCAS1" + b"\x00" * 12 + b"encrypted"), "member-upload.txt")},
-            content_type="multipart/form-data",
-        )
-        self.assertEqual(upload.status_code, 201)
-        cid = upload.get_json()["cid"]
-        verify = self.client.post(
-            f"/api/spaces/{space_id}/files/{cid}/verify",
-            headers=reader_headers,
-        )
-        self.assertEqual(verify.get_json()["status"], "PASSED")
-
-    def test_shared_storage_migration_preserves_access_and_cleans_legacy_chunks(self):
-        created = self.client.post("/api/spaces", json={"name": "Legacy space"})
-        space = created.get_json()
-        space_id = space["space_id"]
-        reader_headers = {"Authorization": f"Bearer {space['share_token']}"}
+    def test_legacy_shared_storage_migration_cleans_legacy_chunks(self):
         components = self.app.extensions["dcas"]
         metadata = components["metadata"]
         network = components["network"]
         encryptor = components["storage_encryptor"]
+        space_id = "legacy-migration-space"
+        metadata.create_shared_space(
+            space_id,
+            "Legacy space",
+            "legacy-admin-hash",
+            "legacy-share-hash",
+        )
 
         client_key = b"c" * 32
         nonce = b"n" * 12
@@ -1705,26 +1479,19 @@ class TestWebApp(unittest.TestCase):
         )
         self.assertEqual(public_duplicate.status_code, 409)
 
-        downloaded = self.client.get(
-            f"/api/spaces/{space_id}/files/{legacy_cid}/download",
-            headers=reader_headers,
-        )
-        self.assertEqual(downloaded.status_code, 200)
-        self.assertEqual(downloaded.data, client_payload)
-        verification = self.client.post(
-            f"/api/spaces/{space_id}/files/{legacy_cid}/verify",
-            headers=reader_headers,
-        )
-        self.assertEqual(verification.get_json()["status"], "PASSED")
-
         repeated = migrate_shared_storage(components)
         self.assertEqual(repeated, {"migrated": 0, "already_encrypted": 2})
         self.assertEqual(metadata.get_manifest(wrapped_cid)["cid"]["cid"], wrapped_cid)
 
-    def test_shared_storage_migration_stops_on_invalid_envelope(self):
-        created = self.client.post("/api/spaces", json={"name": "Damaged space"})
-        space_id = created.get_json()["space_id"]
+    def test_legacy_shared_storage_migration_stops_on_invalid_envelope(self):
         components = self.app.extensions["dcas"]
+        space_id = "damaged-legacy-space"
+        components["metadata"].create_shared_space(
+            space_id,
+            "Damaged legacy space",
+            "legacy-admin-hash",
+            "legacy-share-hash",
+        )
         encryptor = components["storage_encryptor"]
         envelope = encryptor.encrypt(b"client payload")
         damaged = envelope[:-1] + bytes([envelope[-1] ^ 1])

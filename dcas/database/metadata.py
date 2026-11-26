@@ -79,6 +79,27 @@ class MetadataStore:
             )
 
         cursor.execute("""
+            CREATE TABLE IF NOT EXISTS public_folders (
+                folder_id    TEXT PRIMARY KEY,
+                name         TEXT NOT NULL,
+                description  TEXT NOT NULL DEFAULT '',
+                created_at   TEXT NOT NULL
+            )
+        """)
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS public_folder_files (
+                folder_id   TEXT NOT NULL,
+                cid         TEXT NOT NULL,
+                created_at  TEXT NOT NULL,
+                PRIMARY KEY (folder_id, cid)
+            )
+        """)
+        cursor.execute("""
+            CREATE INDEX IF NOT EXISTS idx_public_folder_files_cid
+            ON public_folder_files(cid)
+        """)
+
+        cursor.execute("""
             CREATE TABLE IF NOT EXISTS audit_log (
                 id          INTEGER PRIMARY KEY AUTOINCREMENT,
                 timestamp   TEXT NOT NULL,
@@ -318,6 +339,96 @@ class MetadataStore:
         self.conn.commit()
         return cursor.rowcount > 0
 
+    def create_public_folder(
+        self,
+        folder_id: str,
+        name: str,
+        description: str,
+    ) -> None:
+        self.conn.execute(
+            """
+            INSERT INTO public_folders (folder_id, name, description, created_at)
+            VALUES (?, ?, ?, ?)
+            """,
+            (folder_id, name, description, datetime.now(timezone.utc).isoformat()),
+        )
+        self.conn.commit()
+
+    def get_public_folder(self, folder_id: str) -> Optional[dict]:
+        row = self.conn.execute(
+            """
+            SELECT folder_id, name, description, created_at
+            FROM public_folders WHERE folder_id = ?
+            """,
+            (folder_id,),
+        ).fetchone()
+        return dict(row) if row else None
+
+    def list_public_folders(self) -> list[dict]:
+        rows = self.conn.execute(
+            """
+            SELECT folder_id, name, description, created_at
+            FROM public_folders ORDER BY created_at DESC
+            """
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    def list_public_folder_files(self, folder_id: str) -> list[dict]:
+        rows = self.conn.execute(
+            """
+            SELECT files.id, files.cid, files.filename, files.total_size,
+                   files.chunk_count, files.owner, files.created_at
+            FROM public_folder_files
+            JOIN files ON files.cid = public_folder_files.cid
+            WHERE public_folder_files.folder_id = ? AND files.space_id IS NULL
+            ORDER BY files.created_at DESC
+            """,
+            (folder_id,),
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    def add_file_to_public_folder(self, folder_id: str, cid: str) -> bool:
+        cursor = self.conn.execute(
+            """
+            INSERT OR IGNORE INTO public_folder_files (folder_id, cid, created_at)
+            SELECT ?, ?, ?
+            WHERE EXISTS (
+                SELECT 1 FROM public_folders WHERE folder_id = ?
+            ) AND EXISTS (
+                SELECT 1 FROM files WHERE cid = ? AND space_id IS NULL
+            )
+            """,
+            (
+                folder_id,
+                cid,
+                datetime.now(timezone.utc).isoformat(),
+                folder_id,
+                cid,
+            ),
+        )
+        self.conn.commit()
+        return cursor.rowcount > 0
+
+    def remove_file_from_public_folder(self, folder_id: str, cid: str) -> bool:
+        cursor = self.conn.execute(
+            "DELETE FROM public_folder_files WHERE folder_id = ? AND cid = ?",
+            (folder_id, cid),
+        )
+        self.conn.commit()
+        return cursor.rowcount > 0
+
+    def delete_public_folder(self, folder_id: str) -> bool:
+        self.conn.execute(
+            "DELETE FROM public_folder_files WHERE folder_id = ?",
+            (folder_id,),
+        )
+        cursor = self.conn.execute(
+            "DELETE FROM public_folders WHERE folder_id = ?",
+            (folder_id,),
+        )
+        self.conn.commit()
+        return cursor.rowcount > 0
+
     def get_private_cids(self) -> set[str]:
         rows = self.conn.execute(
             "SELECT cid FROM files WHERE space_id IS NOT NULL"
@@ -328,6 +439,10 @@ class MetadataStore:
         """Delete a file's metadata by CID."""
         file_info = self.get_file_info(cid)
         is_private = bool(file_info and file_info.get("space_id"))
+        self.conn.execute(
+            "DELETE FROM public_folder_files WHERE cid = ?",
+            (cid,),
+        )
         if is_private:
             self.conn.execute(
                 """

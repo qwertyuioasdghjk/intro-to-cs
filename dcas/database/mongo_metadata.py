@@ -21,12 +21,20 @@ class MongoMetadataStore:
         self.db = self.client[database_name]
         self.files = self.db["files"]
         self.shared_spaces = self.db["shared_spaces"]
+        self.public_folders = self.db["public_folders"]
+        self.public_folder_files = self.db["public_folder_files"]
         self.audit_log = self.db["audit_log"]
         self.files.create_index("cid", unique=True)
         self.files.create_index("space_id")
         self.files.create_index("source_fingerprint")
         self.files.create_index([("hash_digest", 1), ("algorithm", 1)])
         self.shared_spaces.create_index("space_id", unique=True)
+        self.public_folders.create_index("folder_id", unique=True)
+        self.public_folder_files.create_index(
+            [("folder_id", 1), ("cid", 1)],
+            unique=True,
+        )
+        self.public_folder_files.create_index("cid")
         self.audit_log.create_index([("cid", 1)])
         self.audit_log.create_index([("event_type", 1)])
         self.audit_log.create_index([("timestamp", DESCENDING)])
@@ -191,6 +199,82 @@ class MongoMetadataStore:
         result = self.shared_spaces.delete_one({"space_id": space_id})
         return result.deleted_count > 0
 
+    def create_public_folder(
+        self,
+        folder_id: str,
+        name: str,
+        description: str,
+    ) -> None:
+        self.public_folders.insert_one({
+            "folder_id": folder_id,
+            "name": name,
+            "description": description,
+            "created_at": datetime.now(timezone.utc).isoformat(),
+        })
+
+    def get_public_folder(self, folder_id: str) -> Optional[dict]:
+        return self.public_folders.find_one({"folder_id": folder_id}, {"_id": 0})
+
+    def list_public_folders(self) -> list[dict]:
+        return list(
+            self.public_folders.find({}, {"_id": 0}).sort("created_at", DESCENDING)
+        )
+
+    def list_public_folder_files(self, folder_id: str) -> list[dict]:
+        cids = [
+            item["cid"]
+            for item in self.public_folder_files.find(
+                {"folder_id": folder_id},
+                {"_id": 0, "cid": 1},
+            )
+        ]
+        if not cids:
+            return []
+        projection = {
+            "_id": 1,
+            "cid": 1,
+            "filename": 1,
+            "total_size": 1,
+            "chunk_count": 1,
+            "owner": 1,
+            "created_at": 1,
+        }
+        documents = self.files.find(
+            {"cid": {"$in": cids}, "space_id": None},
+            projection,
+        ).sort("created_at", DESCENDING)
+        return [self._with_string_id(document) for document in documents]
+
+    def add_file_to_public_folder(self, folder_id: str, cid: str) -> bool:
+        if (
+            self.get_public_folder(folder_id) is None
+            or self.files.find_one({"cid": cid, "space_id": None}, {"_id": 1}) is None
+        ):
+            return False
+        result = self.public_folder_files.update_one(
+            {"folder_id": folder_id, "cid": cid},
+            {"$setOnInsert": {
+                "folder_id": folder_id,
+                "cid": cid,
+                "created_at": datetime.now(timezone.utc).isoformat(),
+            }},
+            upsert=True,
+        )
+        return result.upserted_id is not None
+
+    def remove_file_from_public_folder(self, folder_id: str, cid: str) -> bool:
+        result = self.public_folder_files.delete_one(
+            {"folder_id": folder_id, "cid": cid}
+        )
+        return result.deleted_count > 0
+
+    def delete_public_folder(self, folder_id: str) -> bool:
+        result = self.public_folders.delete_one({"folder_id": folder_id})
+        if result.deleted_count:
+            self.public_folder_files.delete_many({"folder_id": folder_id})
+            return True
+        return False
+
     def get_private_cids(self) -> set[str]:
         return {
             document["cid"]
@@ -214,6 +298,7 @@ class MongoMetadataStore:
             )
         result = self.files.delete_one({"cid": cid})
         if result.deleted_count:
+            self.public_folder_files.delete_many({"cid": cid})
             if is_private:
                 self.log_event(
                     "DELETE",

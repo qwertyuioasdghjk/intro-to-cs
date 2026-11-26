@@ -23,7 +23,7 @@
       <nav class="main-nav" aria-label="Main navigation">
         <a class="nav-link active" href="#overview"><span class="nav-icon">⌂</span>Overview</a>
         <a class="nav-link" href="#files"><span class="nav-icon">▤</span>Public files</a>
-        <a class="nav-link" href="#spaces"><span class="nav-icon">◇</span>Private spaces</a>
+        <a class="nav-link" href="#public-folders"><span class="nav-icon">▱</span>Public folders</a>
         <a class="nav-link" href="#network"><span class="nav-icon">◈</span>Network</a>
         <a class="nav-link" href="#activity"><span class="nav-icon">◷</span>Activity</a>
       </nav>
@@ -64,20 +64,6 @@
           </div>
         </section>
 
-        <section class="panel access-entry">
-          <div>
-            <p class="eyebrow">JOIN A SHARED SPACE</p>
-            <h2>Have an access link?</h2>
-            <p class="welcome-copy">Paste the complete link from the owner to open the shared files.</p>
-          </div>
-          <form id="access-link-form" class="access-link-form">
-            <label class="visually-hidden" for="access-link-input">Shared-space access link</label>
-            <input id="access-link-input" type="text" required autocomplete="url" placeholder="Paste the shared-space link">
-            <button class="button button-primary" type="submit">Open shared space <span>↗</span></button>
-          </form>
-          <p id="access-link-error" class="access-link-error" role="status" aria-live="polite"></p>
-        </section>
-
         <section class="stat-grid" aria-label="Storage summary">
           <article class="stat-card">
             <div class="stat-top"><span class="stat-icon mint">▤</span><span class="stat-label">Stored files</span></div>
@@ -107,7 +93,7 @@
               <div>
                 <p class="eyebrow">ADD TO YOUR NETWORK</p>
                 <h2>Upload a file</h2>
-                <p class="welcome-copy">Unencrypted and visible to all visitors. Use Private spaces for encrypted personal or invite-only files.</p>
+                <p class="welcome-copy">Public files are visible to all visitors and can be organized into searchable folders.</p>
               </div>
               <span class="heading-mark">01</span>
             </div>
@@ -144,7 +130,7 @@
               <div>
                 <p class="eyebrow">PUBLIC LIBRARY</p>
                 <h2>Public files <span class="count-badge" id="files-count">0</span></h2>
-                <p class="welcome-copy">Unencrypted and visible to all visitors. Use Private spaces for encrypted personal or invite-only files.</p>
+                <p class="welcome-copy">Public files are visible to all visitors and can be organized into searchable folders.</p>
               </div>
               <div class="search-wrap"><span aria-hidden="true">⌕</span><input id="search-input" type="search" placeholder="Search files or CID…" aria-label="Search files"></div>
             </div>
@@ -156,6 +142,46 @@
             </div>
             <div class="panel-bottom"><span id="files-summary">Loading public library</span><a href="#files" id="clear-search" class="text-link hidden">Clear search</a></div>
           </article>
+        </section>
+
+        <section class="panel public-folders-panel" id="public-folders">
+          <div class="panel-heading">
+            <div>
+              <p class="eyebrow">DISCOVERABLE CONTENT</p>
+              <h2>Public folders <span class="count-badge" id="public-folder-count">0</span></h2>
+              <p class="welcome-copy">Search folder names, descriptions, filenames, or CIDs. Admins create folders and add existing public files; everyone can browse them. Deleting a folder keeps its files.</p>
+            </div>
+            <label class="search-wrap" for="public-folder-search">
+              <span aria-hidden="true">⌕</span>
+              <input id="public-folder-search" type="search" placeholder="Search public folders…" aria-label="Search public folders and files">
+            </label>
+          </div>
+          <div class="folder-admin-controls">
+            <form id="public-folder-create-form" class="folder-admin-form hidden">
+              <h3>Create a public folder</h3>
+              <label class="field-label" for="public-folder-name">Folder name
+                <input id="public-folder-name" name="name" type="text" maxlength="120" required placeholder="e.g. Climate research">
+              </label>
+              <label class="field-label" for="public-folder-description">Description <span>Optional</span>
+                <textarea id="public-folder-description" name="description" rows="2" maxlength="500" placeholder="What can visitors find here?"></textarea>
+              </label>
+              <button class="button button-primary" type="submit">＋ Create folder</button>
+            </form>
+            <form id="public-folder-add-form" class="folder-admin-form hidden">
+              <h3>Add an existing public file</h3>
+              <label class="field-label" for="public-folder-select">Folder
+                <select id="public-folder-select" required><option value="">Choose a folder</option></select>
+              </label>
+              <label class="field-label" for="public-folder-file-select">Public file
+                <select id="public-folder-file-select" required><option value="">Choose a file</option></select>
+              </label>
+              <button class="button button-secondary" type="submit">Add file to folder</button>
+            </form>
+          </div>
+          <div id="public-folder-list" class="public-folder-list" aria-live="polite">
+            <div class="empty-state">Loading public folders…</div>
+          </div>
+          <div class="panel-bottom"><span id="public-folder-summary">Loading folders</span></div>
         </section>
 
         <section class="panel hash-check-panel" id="hash-check">
@@ -191,61 +217,10 @@
           <div class="activity-list" id="activity-list"><div class="empty-state">Loading audit history…</div></div>
         </section>
 
-        <section class="panel spaces-panel" id="spaces">
-          <div class="panel-heading">
-            <div><p class="eyebrow">PRIVATE BY CAPABILITY</p><h2>Private &amp; shared spaces</h2></div>
-            <span class="activity-caption">Encrypted files · revocable read links</span>
-          </div>
-          <p class="spaces-notice">Spaces are private to this browser by default; they become accessible to others only when you share an access link. File contents are encrypted in your browser before they reach the storage network. Filenames, sizes, and access patterns remain visible to the storage service. Anyone with an active link can read and decrypt files; revoking it blocks future access but cannot take back downloaded or copied data.</p>
-          <div class="spaces-grid">
-            <form id="create-space-form" class="space-form">
-              <label class="field-label" for="space-name">Create a storage space
-                <input id="space-name" name="name" type="text" maxlength="120" required placeholder="e.g. Project research">
-              </label>
-              <label class="field-label" for="space-permission">Link permissions
-                <select id="space-permission" name="permission">
-                  <option value="read_only">Read, verify, and download</option>
-                  <option value="read_write">All above, plus upload</option>
-                </select>
-              </label>
-              <button class="button button-primary" type="submit">＋ Create encrypted space</button>
-            </form>
-            <form id="space-upload-form" class="space-form">
-              <label class="field-label" for="space-select">Add an encrypted file
-                <select id="space-select" required aria-label="Choose a shared space">
-                  <option value="">Create a space first</option>
-                </select>
-              </label>
-              <label class="field-label" for="space-file">File
-                <input id="space-file" type="file" required>
-              </label>
-              <button class="button button-secondary" type="submit">Encrypt and upload</button>
-            </form>
-          </div>
-          <div id="spaces-list" class="spaces-list"><div class="empty-state">Your spaces will appear here. Space owner keys are kept in this browser.</div></div>
-          <p class="space-key-warning">Save your owner key and share link securely. This demo stores owner credentials in this browser and does not provide account recovery; it is not a substitute for production identity and key management.</p>
-        </section>
-
         <footer class="page-footer"><span><span class="footer-mark">D</span> DCAS <span class="footer-divider">·</span> Decentralized Content-Addressed Storage</span><span>Integrity, built into every byte.</span></footer>
       </div>
     </main>
   </div>
-
-  <main id="shared-view" class="shared-view hidden">
-    <header class="shared-header"><a class="brand shared-brand" href="/"><span class="brand-mark" aria-hidden="true">D</span><span><strong>DCAS</strong><small>Encrypted shared storage</small></span></a><span class="live-pill"><span class="status-dot"></span><span id="shared-permission">Checking access…</span></span></header>
-    <section class="panel shared-panel">
-      <p class="eyebrow">DECENTRALIZED SHARED SPACE</p>
-      <h1 id="shared-title">Opening secure space…</h1>
-      <p id="shared-description" class="welcome-copy">Files are encrypted in the owner's browser. Your link controls which actions are available.</p>
-      <form id="shared-upload-form" class="shared-upload hidden">
-        <label class="field-label" for="shared-upload-file">Upload an encrypted file
-          <input id="shared-upload-file" type="file" required>
-        </label>
-        <button class="button button-primary" type="submit">Encrypt and upload</button>
-      </form>
-      <div id="shared-files" class="shared-files" role="status" aria-live="polite"><div class="empty-state">Checking your access link…</div></div>
-    </section>
-  </main>
 
   <dialog class="detail-dialog" id="file-dialog" aria-labelledby="dialog-title">
     <div class="dialog-header">

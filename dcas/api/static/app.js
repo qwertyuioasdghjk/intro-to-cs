@@ -8,15 +8,14 @@ const fileDialog = $("#file-dialog");
 const toastRegion = $("#toast-region");
 const ADMIN_SESSION_KEY = "dcas.admin-token";
 let allFiles = [];
+let allPublicFolders = [];
 let selectedFile = null;
 let refreshInProgress = false;
-let activeSharedAccess = null;
 let adminAuthorized = false;
 let adminConfigured = false;
 let chaosEnabled = false;
 let networkStatus = null;
 let dashboardLoaded = false;
-let ownedSpacesLoaded = false;
 const MAX_UPLOAD_BYTES = Number(document.querySelector('meta[name="dcas-max-upload-bytes"]')?.content) || 25 * 1024 * 1024;
 const ACCESS_TOKEN_REQUIRED = document.querySelector('meta[name="dcas-access-token-required"]')?.content === "true";
 
@@ -101,9 +100,11 @@ function renderAdminState() {
 
   if (dashboardLoaded) {
     renderFiles();
+    renderPublicFolders();
     if (networkStatus) renderNetwork(networkStatus);
   }
-  if (ownedSpacesLoaded) renderOwnedSpaces();
+  $("#public-folder-create-form").classList.toggle("hidden", !adminAuthorized);
+  $("#public-folder-add-form").classList.toggle("hidden", !adminAuthorized);
   renderCorruptChunkActions();
 }
 
@@ -234,6 +235,211 @@ function renderFiles(files = allFiles) {
   $("#clear-search").classList.toggle("hidden", !query);
 }
 
+function renderPublicFolders() {
+  const folderList = $("#public-folder-list");
+  const query = $("#public-folder-search").value.trim().toLowerCase();
+  const visibleFolders = allPublicFolders.flatMap((folder) => {
+    const folderMatches = [folder.name, folder.description]
+      .some((value) => String(value || "").toLowerCase().includes(query));
+    const matchingFiles = (folder.files || []).filter((file) => (
+      [file.filename, file.cid]
+        .some((value) => String(value || "").toLowerCase().includes(query))
+    ));
+    if (query && !folderMatches && !matchingFiles.length) return [];
+    return [{
+      ...folder,
+      visibleFiles: folderMatches || !query ? folder.files || [] : matchingFiles
+    }];
+  });
+
+  folderList.replaceChildren();
+  $("#public-folder-count").textContent = String(allPublicFolders.length);
+  if (!visibleFolders.length) {
+    folderList.append(node(
+      "div",
+      "empty-state",
+      query ? "No public folders or files match your search." : "No public folders have been created yet."
+    ));
+  } else {
+    for (const folder of visibleFolders) {
+      const card = node("article", "public-folder-card");
+      const heading = node("div", "public-folder-heading");
+      const info = node("div");
+      info.append(
+        node("h3", "public-folder-title", folder.name),
+        node("p", "public-folder-description", folder.description || "No description provided."),
+        node(
+          "div",
+          "public-folder-meta",
+          `${folder.file_count} ${folder.file_count === 1 ? "file" : "files"} · Created ${formatDate(folder.created_at)}`
+        )
+      );
+      heading.append(info);
+      if (adminAuthorized) {
+        const actions = node("div", "public-folder-admin-actions");
+        const deleteButton = node("button", "button button-danger", "Delete folder");
+        deleteButton.type = "button";
+        deleteButton.addEventListener("click", () => deletePublicFolder(folder));
+        actions.append(deleteButton);
+        heading.append(actions);
+      }
+      card.append(heading);
+
+      const files = node("div", "public-folder-files");
+      if (!folder.visibleFiles.length) {
+        files.append(node(
+          "div",
+          "empty-state",
+          query ? "No files in this folder match your search." : "No files have been added to this folder yet."
+        ));
+      } else {
+        for (const file of folder.visibleFiles) {
+          const row = node("div", "public-folder-file");
+          const fileInfo = node("div", "public-folder-file-info");
+          const openButton = node("button", "public-folder-file-name", file.filename || "Unnamed file");
+          openButton.type = "button";
+          openButton.addEventListener("click", () => openFile(file));
+          const cid = node("span", "public-folder-file-cid", file.cid);
+          cid.title = file.cid;
+          fileInfo.append(openButton, cid);
+          const fileActions = node("div", "public-folder-file-actions");
+          const downloadLink = node("a", "", "Download");
+          downloadLink.href = `/api/download/${encodeURIComponent(file.cid)}`;
+          fileActions.append(downloadLink);
+          if (adminAuthorized) {
+            const removeButton = node("button", "row-action row-action-delete", "Remove");
+            removeButton.type = "button";
+            removeButton.addEventListener("click", () => removePublicFolderFile(folder, file));
+            fileActions.append(removeButton);
+          }
+          row.append(fileInfo, fileActions);
+          files.append(row);
+        }
+      }
+      card.append(files);
+      folderList.append(card);
+    }
+  }
+
+  $("#public-folder-summary").textContent = query
+    ? `Showing ${visibleFolders.length} of ${allPublicFolders.length} folders`
+    : `${allPublicFolders.length} ${allPublicFolders.length === 1 ? "public folder" : "public folders"}`;
+  renderPublicFolderSelectors();
+}
+
+function renderPublicFolderSelectors() {
+  const folderSelect = $("#public-folder-select");
+  const selectedFolder = folderSelect.value;
+  folderSelect.replaceChildren(node("option", "", "Choose a folder"));
+  folderSelect.firstChild.value = "";
+  for (const folder of allPublicFolders) {
+    const option = node("option", "", folder.name);
+    option.value = folder.folder_id;
+    folderSelect.append(option);
+  }
+  if (allPublicFolders.some((folder) => folder.folder_id === selectedFolder)) {
+    folderSelect.value = selectedFolder;
+  }
+
+  const fileSelect = $("#public-folder-file-select");
+  const selectedFileCid = fileSelect.value;
+  fileSelect.replaceChildren(node("option", "", "Choose a public file"));
+  fileSelect.firstChild.value = "";
+  for (const file of allFiles) {
+    const option = node("option", "", `${file.filename} · ${shorten(file.cid, 7)}`);
+    option.value = file.cid;
+    fileSelect.append(option);
+  }
+  if (allFiles.some((file) => file.cid === selectedFileCid)) {
+    fileSelect.value = selectedFileCid;
+  }
+}
+
+async function loadPublicFolders() {
+  try {
+    const result = await api("/api/folders");
+    allPublicFolders = Array.isArray(result.folders) ? result.folders : [];
+    renderPublicFolders();
+  } catch (error) {
+    $("#public-folder-list").replaceChildren(
+      node("div", "empty-state", `Could not load public folders: ${error.message}`)
+    );
+    $("#public-folder-summary").textContent = "Could not load public folders";
+  }
+}
+
+async function createPublicFolder(event) {
+  event.preventDefault();
+  const button = event.submitter;
+  setLoading(button, true, "Creating…");
+  try {
+    const result = await api("/api/folders", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...adminHeaders() },
+      body: JSON.stringify({
+        name: $("#public-folder-name").value.trim(),
+        description: $("#public-folder-description").value.trim()
+      })
+    });
+    event.target.reset();
+    await loadPublicFolders();
+    showToast(`Public folder "${result.name}" created.`);
+  } catch (error) {
+    showToast(`Could not create public folder: ${error.message}`, true);
+  } finally {
+    setLoading(button, false, "＋ Create folder");
+  }
+}
+
+async function addPublicFileToFolder(event) {
+  event.preventDefault();
+  const button = event.submitter;
+  setLoading(button, true, "Adding…");
+  try {
+    const folderId = $("#public-folder-select").value;
+    const cid = $("#public-folder-file-select").value;
+    await api(`/api/folders/${encodeURIComponent(folderId)}/files`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...adminHeaders() },
+      body: JSON.stringify({ cid })
+    });
+    await loadPublicFolders();
+    showToast("Public file added to the folder.");
+  } catch (error) {
+    showToast(`Could not add file to public folder: ${error.message}`, true);
+  } finally {
+    setLoading(button, false, "Add file to folder");
+  }
+}
+
+async function removePublicFolderFile(folder, file) {
+  if (!window.confirm(`Remove "${file.filename}" from "${folder.name}"? The file will remain in the public library.`)) return;
+  try {
+    await api(`/api/folders/${encodeURIComponent(folder.folder_id)}/files/${encodeURIComponent(file.cid)}`, {
+      method: "DELETE",
+      headers: adminHeaders()
+    });
+    await loadPublicFolders();
+    showToast("File removed from the public folder.");
+  } catch (error) {
+    showToast(`Could not remove file from public folder: ${error.message}`, true);
+  }
+}
+
+async function deletePublicFolder(folder) {
+  if (!window.confirm(`Delete "${folder.name}"? Its files will remain in the public library.`)) return;
+  try {
+    await api(`/api/folders/${encodeURIComponent(folder.folder_id)}`, {
+      method: "DELETE",
+      headers: adminHeaders()
+    });
+    await loadPublicFolders();
+    showToast(`Public folder "${folder.name}" deleted.`);
+  } catch (error) {
+    showToast(`Could not delete public folder: ${error.message}`, true);
+  }
+}
+
 function renderNetwork(status) {
   const total = Number(status.total_nodes) || 0;
   const online = Number(status.online_nodes) || 0;
@@ -335,6 +541,7 @@ async function loadDashboard() {
     networkStatus = networkData;
     dashboardLoaded = true;
     renderFiles();
+    await loadPublicFolders();
     renderNetwork(networkData);
     $("#stat-files").textContent = String(fileData.count ?? allFiles.length);
     $("#stat-events").textContent = String(auditData.stats?.total_events ?? "—");
@@ -479,455 +686,6 @@ async function deleteFile(file) {
   }
 }
 
-const SPACE_STORAGE_KEY = "dcas.shared-spaces";
-const spacesList = $("#spaces-list");
-const spaceSelect = $("#space-select");
-
-function readOwnedSpaces() {
-  try {
-    const spaces = JSON.parse(window.localStorage.getItem(SPACE_STORAGE_KEY) || "[]");
-    return Array.isArray(spaces) ? spaces : [];
-  } catch (error) {
-    showToast(`Could not read spaces stored in this browser: ${error.message}`, true);
-    return [];
-  }
-}
-
-function saveOwnedSpaces(spaces) {
-  window.localStorage.setItem(SPACE_STORAGE_KEY, JSON.stringify(spaces));
-}
-
-function bytesToBase64Url(bytes) {
-  let binary = "";
-  for (const byte of bytes) binary += String.fromCharCode(byte);
-  return btoa(binary).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
-}
-
-function base64UrlToBytes(value) {
-  const base64 = value.replaceAll("-", "+").replaceAll("_", "/");
-  const binary = atob(base64 + "=".repeat((4 - base64.length % 4) % 4));
-  return Uint8Array.from(binary, (character) => character.charCodeAt(0));
-}
-
-function sharedAccessUrl(space) {
-  const url = new URL(`/share/${encodeURIComponent(space.space_id)}`, window.location.origin);
-  url.hash = new URLSearchParams({ access: space.share_token, key: space.key }).toString();
-  return url.toString();
-}
-
-function renderSpaceSelector(spaces) {
-  spaceSelect.replaceChildren();
-  const placeholder = node("option", "", spaces.length ? "Choose a shared space" : "Create a space first");
-  placeholder.value = "";
-  spaceSelect.append(placeholder);
-  for (const space of spaces) {
-    const option = node("option", "", space.name);
-    option.value = space.space_id;
-    spaceSelect.append(option);
-  }
-  spaceSelect.disabled = spaces.length === 0;
-}
-
-function renderOwnedSpaces() {
-  const spaces = readOwnedSpaces();
-  renderSpaceSelector(spaces);
-  spacesList.replaceChildren();
-  if (!spaces.length) {
-    spacesList.append(node("div", "empty-state", "Your spaces will appear here. Space owner keys are kept in this browser."));
-    return;
-  }
-
-  for (const space of spaces) {
-    const card = node("article", "space-card");
-    const info = node("div", "space-card-info");
-    const status = node("span", "", "Checking space…");
-    info.append(node("strong", "", space.name), status);
-
-    const actions = node("div", "space-card-actions");
-    const copyButton = node("button", "button button-secondary", "Copy access link");
-    copyButton.type = "button";
-    copyButton.disabled = !space.share_token;
-    copyButton.addEventListener("click", async () => {
-      try {
-        await navigator.clipboard.writeText(sharedAccessUrl(space));
-        showToast(space.allow_upload
-          ? "Access link copied. Anyone with it can read and upload encrypted files."
-          : "Read-only access link copied. Anyone with it can read and decrypt this space.");
-      } catch (error) {
-        showToast(`Could not copy the access link: ${error.message}`, true);
-      }
-    });
-
-    const rotateButton = node("button", "button button-secondary", space.share_token ? "Replace link" : "Create link");
-    rotateButton.type = "button";
-    rotateButton.addEventListener("click", () => rotateSpaceLink(space.space_id));
-    const revokeButton = node("button", "button button-secondary", "Revoke");
-    revokeButton.type = "button";
-    revokeButton.disabled = !space.share_token;
-    revokeButton.addEventListener("click", () => revokeSpaceLink(space.space_id));
-    actions.append(copyButton, rotateButton, revokeButton);
-    if (space.admin_token || adminAuthorized) {
-      const deleteButton = node("button", "button button-danger", "Delete space");
-      deleteButton.type = "button";
-      deleteButton.addEventListener("click", () => deleteSharedSpace(space.space_id));
-      actions.append(deleteButton);
-    }
-    card.append(info, actions);
-    spacesList.append(card);
-
-    api(`/api/spaces/${encodeURIComponent(space.space_id)}/files`, {
-      headers: { Authorization: `Bearer ${space.admin_token}` }
-    }).then((result) => {
-      const permissions = space.allow_upload ? "read/write link" : "read-only link";
-      status.textContent = `${result.count} ${result.count === 1 ? "file" : "files"} · ${space.share_token ? permissions : "link revoked"}`;
-    }).catch((error) => {
-      status.textContent = `Could not load space: ${error.message}`;
-    });
-  }
-}
-
-async function rotateSpaceLink(spaceId) {
-  const spaces = readOwnedSpaces();
-  const space = spaces.find((item) => item.space_id === spaceId);
-  if (!space) return;
-  try {
-    const result = await api(`/api/spaces/${encodeURIComponent(spaceId)}/link/rotate`, {
-      method: "POST",
-      headers: { Authorization: `Bearer ${space.admin_token}` }
-    });
-    space.share_token = result.share_token;
-    saveOwnedSpaces(spaces);
-    renderOwnedSpaces();
-    showToast("New access link created. Any previous link is now invalid.");
-  } catch (error) {
-    showToast(`Could not create an access link: ${error.message}`, true);
-  }
-}
-
-async function revokeSpaceLink(spaceId) {
-  const spaces = readOwnedSpaces();
-  const space = spaces.find((item) => item.space_id === spaceId);
-  if (!space || !window.confirm("Revoke this link? People using it will lose future access.")) return;
-  try {
-    const result = await api(`/api/spaces/${encodeURIComponent(spaceId)}/link`, {
-      method: "DELETE",
-      headers: { Authorization: `Bearer ${space.admin_token}` }
-    });
-    space.share_token = "";
-    saveOwnedSpaces(spaces);
-    renderOwnedSpaces();
-    showToast(result.message);
-  } catch (error) {
-    showToast(`Could not revoke the access link: ${error.message}`, true);
-  }
-}
-
-async function deleteSharedSpace(spaceId) {
-  const spaces = readOwnedSpaces();
-  const space = spaces.find((item) => item.space_id === spaceId);
-  if (!space) return;
-  if (!window.confirm(`Delete "${space.name}" and all of its files? This cannot be undone.`)) return;
-
-  try {
-    const headers = space.admin_token
-      ? { Authorization: `Bearer ${space.admin_token}` }
-      : adminHeaders();
-    const result = await api(`/api/spaces/${encodeURIComponent(spaceId)}`, {
-      method: "DELETE",
-      headers
-    });
-    saveOwnedSpaces(spaces.filter((item) => item.space_id !== spaceId));
-    renderOwnedSpaces();
-    await loadDashboard();
-    showToast(`Shared space deleted with ${result.deleted_files} ${result.deleted_files === 1 ? "file" : "files"}.`);
-  } catch (error) {
-    showToast(`Could not delete the shared space: ${error.message}`, true);
-  }
-}
-
-async function createSharedSpace(event) {
-  event.preventDefault();
-  const nameInput = $("#space-name");
-  if (!window.crypto?.subtle) {
-    showToast("Browser encryption requires HTTPS or localhost and Web Crypto support.", true);
-    return;
-  }
-  const button = event.submitter;
-  setLoading(button, true, "Creating…");
-  try {
-    const result = await api("/api/spaces", {
-      method: "POST",
-      headers: { "Content-Type": "application/json", ...accessHeaders() },
-      body: JSON.stringify({
-        name: nameInput.value.trim(),
-        allow_upload: $("#space-permission").value === "read_write"
-      })
-    });
-    const key = window.crypto.getRandomValues(new Uint8Array(32));
-    const spaces = readOwnedSpaces();
-    spaces.push({
-      space_id: result.space_id,
-      name: result.name,
-      admin_token: result.admin_token,
-      share_token: result.share_token,
-      allow_upload: result.allow_upload,
-      key: bytesToBase64Url(key)
-    });
-    saveOwnedSpaces(spaces);
-    event.target.reset();
-    renderOwnedSpaces();
-    showToast(`Encrypted space created with ${result.allow_upload ? "read/write" : "read-only"} link access.`);
-  } catch (error) {
-    showToast(`Could not create the space: ${error.message}`, true);
-  } finally {
-    setLoading(button, false, "＋ Create encrypted space");
-  }
-}
-
-async function uploadToSharedSpace(event) {
-  event.preventDefault();
-  const file = $("#space-file").files[0];
-  const space = readOwnedSpaces().find((item) => item.space_id === spaceSelect.value);
-  if (!file || !space) {
-    showToast("Choose a shared space and a file first.", true);
-    return;
-  }
-  if (!fileWithinUploadLimit(file)) return;
-  if (!window.crypto?.subtle) {
-    showToast("Browser encryption requires HTTPS or localhost and Web Crypto support.", true);
-    return;
-  }
-
-  const button = event.submitter;
-  setLoading(button, true, "Encrypting and uploading…");
-  try {
-    const encryptedFile = await encryptSharedFile(file, space.key);
-    const formData = new FormData();
-    formData.append("file", encryptedFile, file.name);
-    const result = await api(`/api/spaces/${encodeURIComponent(space.space_id)}/files`, {
-      method: "POST",
-      headers: { Authorization: `Bearer ${space.admin_token}` },
-      body: formData
-    });
-    event.target.reset();
-    showToast(`${result.filename} encrypted and added to ${space.name}.`);
-    renderOwnedSpaces();
-  } catch (error) {
-    showToast(`Could not encrypt or upload the file: ${error.message}`, true);
-  } finally {
-    setLoading(button, false, "Encrypt and upload");
-  }
-}
-
-async function encryptSharedFile(file, encodedKey) {
-  const keyBytes = base64UrlToBytes(encodedKey);
-  const cryptoKey = await window.crypto.subtle.importKey("raw", keyBytes, "AES-GCM", false, ["encrypt"]);
-  const iv = window.crypto.getRandomValues(new Uint8Array(12));
-  const encrypted = new Uint8Array(await window.crypto.subtle.encrypt(
-    { name: "AES-GCM", iv },
-    cryptoKey,
-    await file.arrayBuffer()
-  ));
-  const payload = new Blob([new TextEncoder().encode("DCAS1"), iv, encrypted], { type: "application/octet-stream" });
-  return new File([payload], file.name, { type: "application/octet-stream" });
-}
-
-function openAccessLink(event) {
-  event.preventDefault();
-  const errorOutput = $("#access-link-error");
-  errorOutput.textContent = "";
-  try {
-    const url = new URL($("#access-link-input").value.trim());
-    const access = new URLSearchParams(url.hash.slice(1));
-    if (
-      url.origin !== window.location.origin
-      || !/^\/share\/[A-Za-z0-9_-]+$/.test(url.pathname)
-      || !access.get("access")
-      || !access.get("key")
-    ) {
-      throw new Error("Paste a complete shared-space link from this DCAS site.");
-    }
-    window.location.assign(url.href);
-  } catch (error) {
-    errorOutput.textContent = error.message || "That access link is not valid.";
-  }
-}
-
-async function loadSharedSpaceFiles() {
-  const { spaceId, token, key } = activeSharedAccess;
-  const result = await api(`/api/spaces/${encodeURIComponent(spaceId)}/files`, {
-    headers: { Authorization: `Bearer ${token}` }
-  });
-  const canUpload = Boolean(result.can_upload);
-  $("#shared-title").textContent = result.name;
-  $("#shared-permission").textContent = canUpload ? "Read and upload" : "Read-only access";
-  $("#shared-description").textContent = canUpload
-    ? "This link can view, verify, download, and add encrypted files."
-    : "This link can view, verify, and download files. Only the owner can upload.";
-  $("#shared-upload-form").classList.toggle("hidden", !canUpload);
-
-  const sharedFiles = $("#shared-files");
-  sharedFiles.replaceChildren();
-  if (!result.files.length) {
-    sharedFiles.append(node("div", "empty-state", "This space does not contain any files yet."));
-    return;
-  }
-
-  for (const file of result.files) {
-    const row = node("article", "shared-file-row");
-    const info = node("div");
-    const status = node("span", "shared-file-status");
-    info.append(
-      node("div", "shared-file-name", file.filename),
-      node("div", "shared-file-meta", `${formatBytes(file.total_size)} · Encrypted on the storage network`),
-      status
-    );
-    const actions = node("div", "shared-file-actions");
-    const verify = node("button", "button button-secondary", "Verify integrity");
-    verify.type = "button";
-    verify.addEventListener("click", () => verifySharedFile(spaceId, file, token, verify, status));
-    const download = node("button", "button button-secondary", "Decrypt and download");
-    download.type = "button";
-    download.addEventListener("click", () => downloadSharedFile(spaceId, file, token, key, download));
-    actions.append(verify, download);
-    row.append(info, actions);
-    sharedFiles.append(row);
-  }
-}
-
-async function openSharedSpace() {
-  $(".app-shell").classList.add("hidden");
-  $("#shared-view").classList.remove("hidden");
-  const access = new URLSearchParams(window.location.hash.slice(1));
-  const token = access.get("access");
-  const key = access.get("key");
-  window.history.replaceState(null, "", window.location.pathname);
-  const sharedFiles = $("#shared-files");
-  if (!token || !key) {
-    $("#shared-title").textContent = "Access link is incomplete";
-    sharedFiles.replaceChildren(node("div", "empty-state", "Paste a complete link on the dashboard or ask the owner for a new one."));
-    return;
-  }
-
-  const spaceId = decodeURIComponent(window.location.pathname.split("/").pop());
-  activeSharedAccess = { spaceId, token, key };
-  try {
-    await loadSharedSpaceFiles();
-  } catch (error) {
-    $("#shared-title").textContent = "Could not open this space";
-    sharedFiles.replaceChildren(node("div", "empty-state", `Access failed: ${error.message}. Ask the owner for a current link.`));
-  }
-}
-
-async function verifySharedFile(spaceId, file, token, button, status) {
-  setLoading(button, true, "Verifying…");
-  status.className = "shared-file-status";
-  status.textContent = "";
-  try {
-    const result = await api(`/api/spaces/${encodeURIComponent(spaceId)}/files/${encodeURIComponent(file.cid)}/verify`, {
-      method: "POST",
-      headers: { Authorization: `Bearer ${token}` }
-    });
-    const passed = result.status === "PASSED";
-    status.classList.toggle("failure", !passed);
-    status.textContent = `${passed ? "Integrity verified" : "Integrity check failed"}: ${result.message || "Check complete."}`;
-    showToast(`${file.filename}: ${passed ? "integrity verified" : "integrity check failed"}.`, !passed);
-  } catch (error) {
-    status.classList.add("failure");
-    status.textContent = `Verification failed: ${error.message}`;
-    showToast(`Could not verify ${file.filename}: ${error.message}`, true);
-  } finally {
-    setLoading(button, false, "Verify integrity");
-  }
-}
-
-async function uploadToSharedSpaceFromLink(event) {
-  event.preventDefault();
-  if (!activeSharedAccess) return;
-  const file = $("#shared-upload-file").files[0];
-  if (!file) {
-    showToast("Choose a file to upload.", true);
-    return;
-  }
-  if (!fileWithinUploadLimit(file)) return;
-  if (!window.crypto?.subtle) {
-    showToast("Browser encryption requires HTTPS or localhost and Web Crypto support.", true);
-    return;
-  }
-  const button = event.submitter;
-  setLoading(button, true, "Encrypting and uploading…");
-  let uploadedName = "";
-  try {
-    const encryptedFile = await encryptSharedFile(file, activeSharedAccess.key);
-    const formData = new FormData();
-    formData.append("file", encryptedFile, file.name);
-    const response = await api(
-      `/api/spaces/${encodeURIComponent(activeSharedAccess.spaceId)}/files`,
-      {
-        method: "POST",
-        headers: { Authorization: `Bearer ${activeSharedAccess.token}` },
-        body: formData
-      }
-    );
-    uploadedName = response.filename;
-    event.target.reset();
-  } catch (error) {
-    showToast(`Could not encrypt or upload the file: ${error.message}`, true);
-  } finally {
-    setLoading(button, false, "Encrypt and upload");
-  }
-
-  if (uploadedName) {
-    showToast(`${uploadedName} encrypted and added to the shared space.`);
-    try {
-      await loadSharedSpaceFiles();
-    } catch (error) {
-      showToast(`Upload succeeded, but the file list could not refresh: ${error.message}`, true);
-    }
-  }
-}
-
-async function downloadSharedFile(spaceId, file, token, encodedKey, button) {
-  setLoading(button, true, "Decrypting…");
-  try {
-    const response = await fetch(
-      `/api/spaces/${encodeURIComponent(spaceId)}/files/${encodeURIComponent(file.cid)}/download`,
-      { headers: { Authorization: `Bearer ${token}` } }
-    );
-    if (!response.ok) {
-      const payload = await response.json().catch(() => null);
-      throw new Error(payload?.error || `Request failed (${response.status})`);
-    }
-    const bytes = new Uint8Array(await response.arrayBuffer());
-    const header = new TextDecoder().decode(bytes.slice(0, 5));
-    if (header !== "DCAS1" || bytes.length < 18) {
-      throw new Error("The encrypted file format is invalid.");
-    }
-    const cryptoKey = await window.crypto.subtle.importKey(
-      "raw",
-      base64UrlToBytes(encodedKey),
-      "AES-GCM",
-      false,
-      ["decrypt"]
-    );
-    const plain = await window.crypto.subtle.decrypt(
-      { name: "AES-GCM", iv: bytes.slice(5, 17) },
-      cryptoKey,
-      bytes.slice(17)
-    );
-    const url = URL.createObjectURL(new Blob([plain]));
-    const anchor = node("a");
-    anchor.href = url;
-    anchor.download = file.filename;
-    anchor.click();
-    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-  } catch (error) {
-    showToast(`Could not decrypt ${file.filename}: ${error.message}`, true);
-  } finally {
-    setLoading(button, false, "Decrypt and download");
-  }
-}
-
 $("#file-input").addEventListener("change", (event) => {
   const [file] = event.target.files;
   if (file) updateSelectedFile(file);
@@ -1014,6 +772,9 @@ $("#text-form").addEventListener("submit", async (event) => {
 });
 
 $("#search-input").addEventListener("input", () => renderFiles());
+$("#public-folder-search").addEventListener("input", renderPublicFolders);
+$("#public-folder-create-form").addEventListener("submit", createPublicFolder);
+$("#public-folder-add-form").addEventListener("submit", addPublicFileToFolder);
 $("#clear-search").addEventListener("click", (event) => {
   event.preventDefault();
   $("#search-input").value = "";
@@ -1117,18 +878,7 @@ document.querySelectorAll(".nav-link").forEach((link) => {
   });
 });
 
-$("#create-space-form").addEventListener("submit", createSharedSpace);
-$("#space-upload-form").addEventListener("submit", uploadToSharedSpace);
-$("#access-link-form").addEventListener("submit", openAccessLink);
-$("#shared-upload-form").addEventListener("submit", uploadToSharedSpaceFromLink);
-
-if (window.location.pathname.startsWith("/share/")) {
-  openSharedSpace();
-} else {
-  renderOwnedSpaces();
-  ownedSpacesLoaded = true;
-  initializeAdminMode().finally(() => {
-    loadDashboard();
-    window.setInterval(loadDashboard, 30000);
-  });
-}
+initializeAdminMode().finally(() => {
+  loadDashboard();
+  window.setInterval(loadDashboard, 30000);
+});

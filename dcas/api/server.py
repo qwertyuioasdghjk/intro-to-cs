@@ -5,13 +5,11 @@ Endpoints:
     GET    /                  Web dashboard
     POST   /api/upload         Upload a file
     POST   /api/check-hash     Check a file hash against public metadata
-    POST   /api/spaces         Create a capability-protected shared space
-    GET    /api/spaces/<id>/files       List shared-space files with an access token
-    POST   /api/spaces/<id>/files       Upload an encrypted file with write access
-    POST   /api/spaces/<id>/files/<cid>/verify  Verify a shared-space file
-    POST   /api/spaces/<id>/link/rotate Replace the read-only access link
-    DELETE /api/spaces/<id>/link        Revoke the read-only access link
-    DELETE /api/spaces/<id>             Delete a shared space and its files
+    GET    /api/folders        List/search public folders and their files
+    POST   /api/folders        Create a public folder
+    POST   /api/folders/<id>/files       Add a public file to a folder
+    DELETE /api/folders/<id>/files/<cid> Remove a file from a folder
+    DELETE /api/folders/<id>   Delete a folder without deleting its files
     GET    /api/files           List stored files
     GET    /api/file/<cid>      Get file info
     GET    /api/download/<cid>  Download a file
@@ -28,11 +26,10 @@ Endpoints:
 """
 
 import io
-import hashlib
 import os
 import json
-import secrets
 import hmac
+import secrets
 import ipaddress
 import sqlite3
 import threading
@@ -121,9 +118,6 @@ def create_app(
     app.config["DCAS_GLOBAL_STORAGE_QUOTA_BYTES"] = integer_setting(
         "DCAS_GLOBAL_STORAGE_QUOTA_BYTES", 0, allow_zero=True
     )
-    app.config["DCAS_SPACE_STORAGE_QUOTA_BYTES"] = integer_setting(
-        "DCAS_SPACE_STORAGE_QUOTA_BYTES", 0, allow_zero=True
-    )
     app.config["DCAS_RATE_LIMIT_WINDOW_SECONDS"] = integer_setting(
         "DCAS_RATE_LIMIT_WINDOW_SECONDS", 60
     )
@@ -158,15 +152,16 @@ def create_app(
         )
 
         rate_group_by_endpoint = {
-            "create_shared_space": "write",
-            "upload_shared_space_file": "write",
+            "create_public_folder": "write",
+            "add_file_to_public_folder": "write",
+            "remove_file_from_public_folder": "write",
+            "delete_public_folder": "write",
             "upload_file": "write",
             "upload_text": "write",
             "audit_file": "audit",
             "verify_file": "audit",
             "verify_chunks": "audit",
             "verify_merkle": "audit",
-            "verify_shared_space_file": "audit",
             "challenge_node": "challenge",
             "get_audit_log": "audit",
         }
@@ -253,11 +248,7 @@ def create_app(
         response.headers["Referrer-Policy"] = "no-referrer"
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["X-Frame-Options"] = "DENY"
-        if (
-            request.path == "/api/admin/status"
-            or request.path == "/api/spaces"
-            or request.path.startswith("/api/spaces/")
-        ):
+        if request.path == "/api/admin/status":
             response.headers["Cache-Control"] = "no-store"
         return response
 
@@ -319,14 +310,6 @@ def create_app(
             "network": network.get_network_status(),
         })
 
-    @app.route("/share/<space_id>")
-    def shared_space_page(space_id):
-        """Serve the recipient view; its capability arrives only in the URL fragment."""
-        return render_template("index.html")
-
-    def token_hash(token: str) -> str:
-        return hashlib.sha256(token.encode("utf-8")).hexdigest()
-
     def request_token() -> str:
         authorization = request.headers.get("Authorization", "")
         scheme, separator, token = authorization.partition(" ")
@@ -380,11 +363,9 @@ def create_app(
     def quota_error(
         incoming_size: int,
         *,
-        space_id: str | None = None,
         replacing_cid: str | None = None,
     ) -> tuple[dict, int] | None:
         global_quota = app.config["DCAS_GLOBAL_STORAGE_QUOTA_BYTES"]
-        space_quota = app.config["DCAS_SPACE_STORAGE_QUOTA_BYTES"]
         replaced_file = metadata.get_file_info(replacing_cid) if replacing_cid else None
         global_used = sum(
             item["total_size"] for item in metadata.list_files(include_private=True)
@@ -397,30 +378,7 @@ def create_app(
             if global_used + incoming_size > global_quota:
                 return {"error": "Global storage quota exceeded."}, 507
 
-        if space_id is not None and space_quota:
-            existing_file_size = sum(
-                item["total_size"] for item in metadata.list_files(space_id=space_id)
-            )
-            if replaced_file and replaced_file.get("space_id") == space_id:
-                existing_file_size -= replaced_file["total_size"]
-            if existing_file_size + incoming_size > space_quota:
-                return {"error": "Shared-space storage quota exceeded."}, 507
         return None
-
-    def get_space_access(space_id: str) -> tuple[dict | None, str | None]:
-        space = metadata.get_shared_space(space_id)
-        if space is None:
-            return None, None
-        token = request_token()
-        if not token:
-            return space, None
-        digest = token_hash(token)
-        if hmac.compare_digest(digest, space["admin_token_hash"]):
-            return space, "admin"
-        share_hash = space.get("share_token_hash")
-        if share_hash and hmac.compare_digest(digest, share_hash):
-            return space, "writer" if space.get("allow_upload") else "reader"
-        return space, None
 
     def download_response(file_data: bytes, filename: str):
         sanitized_filename = "".join(
@@ -459,180 +417,6 @@ def create_app(
                     for placement in other_manifest.get("placements", [])
                 )
         network.delete_file_chunks(old_manifest, referenced_hashes)
-
-    @app.route("/api/spaces", methods=["POST"])
-    def create_shared_space():
-        if not is_access_authorized():
-            return authorization_error()
-        data = request.get_json(silent=True)
-        if not isinstance(data, dict) or not isinstance(data.get("name"), str):
-            return jsonify({"error": "A space name is required"}), 400
-        name = data["name"].strip()
-        if not name or len(name) > 120:
-            return jsonify({"error": "Space name must be between 1 and 120 characters"}), 400
-        allow_upload = data.get("allow_upload", False)
-        if not isinstance(allow_upload, bool):
-            return jsonify({"error": "'allow_upload' must be a boolean"}), 400
-
-        space_id = secrets.token_urlsafe(18)
-        admin_token = secrets.token_urlsafe(32)
-        share_token = secrets.token_urlsafe(32)
-        metadata.create_shared_space(
-            space_id,
-            name,
-            token_hash(admin_token),
-            token_hash(share_token),
-            allow_upload=allow_upload,
-        )
-        metadata.log_event("SPACE_CREATE", details="Shared space created")
-        return jsonify({
-            "space_id": space_id,
-            "name": name,
-            "admin_token": admin_token,
-            "share_token": share_token,
-            "allow_upload": allow_upload,
-        }), 201
-
-    @app.route("/api/spaces/<space_id>/files", methods=["GET"])
-    def list_shared_space_files(space_id):
-        space, access = get_space_access(space_id)
-        if space is None or access is None:
-            return jsonify({"error": "Shared space not found or access denied"}), 404
-        files = metadata.list_files(space_id=space_id)
-        return jsonify({
-            "space_id": space_id,
-            "name": space["name"],
-            "files": files,
-            "count": len(files),
-            "can_upload": access in ("admin", "writer"),
-        })
-
-    @app.route("/api/spaces/<space_id>/files", methods=["POST"])
-    @serialize_quota_upload
-    def upload_shared_space_file(space_id):
-        space, access = get_space_access(space_id)
-        if space is None or access not in ("admin", "writer"):
-            return jsonify({"error": "Shared space not found or write access required"}), 404
-        if "file" not in request.files:
-            return jsonify({"error": "No file part in request"}), 400
-        file = request.files["file"]
-        if not file.filename:
-            return jsonify({"error": "No selected file"}), 400
-
-        file_data = file.read()
-        quota_failure = quota_error(len(file_data), space_id=space_id)
-        if quota_failure:
-            return jsonify(quota_failure[0]), quota_failure[1]
-        if not file_data.startswith(b"DCAS1"):
-            return jsonify({"error": "Shared-space uploads must use the DCAS1 client-side envelope"}), 400
-        try:
-            stored_data = storage_encryptor.encrypt(file_data)
-            manifest = network.store_por_bytes(stored_data, filename=file.filename)
-        except RuntimeError as error:
-            return jsonify({"error": str(error)}), 503
-
-        manifest["storage_encrypted"] = True
-        manifest["source_fingerprint"] = storage_encryptor.fingerprint(file_data)
-        cid = manifest["cid"]["cid"]
-        existing = metadata.get_file_info(cid)
-        if existing:
-            return jsonify({"error": "This content is already stored; choose a different file"}), 409
-        metadata.store_manifest(manifest, owner="shared", space_id=space_id)
-        return jsonify({
-            "message": "File added to the shared space.",
-            "cid": cid,
-            "filename": manifest["filename"],
-            "total_size": manifest["total_size"],
-            "created_at": metadata.get_file_info(cid)["created_at"],
-        }), 201
-
-    @app.route("/api/spaces/<space_id>/files/<cid>/download", methods=["GET"])
-    def download_shared_space_file(space_id, cid):
-        space, access = get_space_access(space_id)
-        info = metadata.get_file_info(cid)
-        if space is None or access is None or not info or info.get("space_id") != space_id:
-            return jsonify({"error": "File not found"}), 404
-        manifest = metadata.get_manifest(cid)
-        file_data = network.retrieve_file(manifest)
-        if file_data is None:
-            return jsonify({"error": "Could not retrieve file from network"}), 500
-        try:
-            file_data = storage_encryptor.decrypt(file_data)
-        except StorageEncryptionError:
-            return jsonify({"error": "Stored file could not be decrypted; check the storage key and data integrity."}), 500
-        metadata.log_event(
-            "RETRIEVE",
-            details="Encrypted file downloaded from shared space",
-        )
-        return download_response(file_data, manifest["filename"])
-
-    @app.route("/api/spaces/<space_id>/files/<cid>/verify", methods=["POST"])
-    def verify_shared_space_file(space_id, cid):
-        space, access = get_space_access(space_id)
-        info = metadata.get_file_info(cid)
-        if space is None or access is None or not info or info.get("space_id") != space_id:
-            return jsonify({"error": "File not found"}), 404
-        manifest = metadata.get_manifest(cid)
-        result = verifier.verify_file_integrity(manifest)
-        metadata.log_event(
-            "VERIFY",
-            details="Encrypted shared-space file integrity checked",
-            status="success" if result.passed else "failure",
-        )
-        return jsonify(result.to_dict())
-
-    @app.route("/api/spaces/<space_id>/link/rotate", methods=["POST"])
-    def rotate_shared_space_link(space_id):
-        space, access = get_space_access(space_id)
-        if space is None or access != "admin":
-            return jsonify({"error": "Shared space not found or owner access required"}), 404
-        share_token = secrets.token_urlsafe(32)
-        metadata.update_shared_space_link(space_id, token_hash(share_token))
-        return jsonify({"share_token": share_token, "message": "A new access link is ready."})
-
-    @app.route("/api/spaces/<space_id>/link", methods=["DELETE"])
-    def revoke_shared_space_link(space_id):
-        space, access = get_space_access(space_id)
-        if space is None or access != "admin":
-            return jsonify({"error": "Shared space not found or owner access required"}), 404
-        metadata.update_shared_space_link(space_id, None)
-        metadata.log_event("SPACE_LINK_REVOKE", details="Shared-space access link revoked")
-        return jsonify({"message": "The shared access link has been revoked."})
-
-    @app.route("/api/spaces/<space_id>", methods=["DELETE"])
-    def delete_shared_space(space_id):
-        space, access = get_space_access(space_id)
-        if space is None or (access != "admin" and not is_admin_authorized()):
-            return jsonify({"error": "Shared space not found or owner access required"}), 404
-
-        files = metadata.list_files(space_id=space_id)
-        manifests = [
-            metadata.get_manifest(file_info["cid"])
-            for file_info in files
-        ]
-        deleted_files = sum(
-            1 for file_info in files if metadata.delete_file(file_info["cid"])
-        )
-
-        referenced_chunk_hashes = set()
-        for file_info in metadata.list_files(include_private=True):
-            manifest = metadata.get_manifest(file_info["cid"])
-            if manifest is not None:
-                referenced_chunk_hashes.update(
-                    placement["chunk_hash"]
-                    for placement in manifest.get("placements", [])
-                )
-        for manifest in manifests:
-            if manifest is not None:
-                network.delete_file_chunks(manifest, referenced_chunk_hashes)
-
-        if not metadata.delete_shared_space(space_id):
-            return jsonify({"error": "Shared space not found or owner access required"}), 404
-        metadata.log_event(
-            "SPACE_DELETE",
-            details=f"Shared space deleted with {deleted_files} files",
-        )
-        return jsonify({"space_id": space_id, "deleted_files": deleted_files})
 
     # ── Upload ──────────────────────────────────────────────────────
 
@@ -820,6 +604,97 @@ def create_app(
         owner = request.args.get("owner")
         files = metadata.list_files(owner=owner)
         return jsonify({"files": files, "count": len(files)})
+
+    @app.route("/api/folders", methods=["GET"])
+    def list_public_folders():
+        """List public folders and their public files, optionally searching both."""
+        query = request.args.get("q", "").strip().casefold()
+        folders = []
+        for folder in metadata.list_public_folders():
+            files = metadata.list_public_folder_files(folder["folder_id"])
+            folder_matches = (
+                not query
+                or query in folder["name"].casefold()
+                or query in folder["description"].casefold()
+            )
+            matching_files = [
+                file
+                for file in files
+                if query in file["filename"].casefold()
+                or query in file["cid"].casefold()
+            ]
+            if query and not folder_matches and not matching_files:
+                continue
+            folders.append({
+                **folder,
+                "files": files if folder_matches else matching_files,
+                "file_count": len(files),
+            })
+        return jsonify({"folders": folders, "count": len(folders)})
+
+    @app.route("/api/folders", methods=["POST"])
+    def create_public_folder():
+        if not is_admin_authorized():
+            return authorization_error()
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict) or not isinstance(data.get("name"), str):
+            return jsonify({"error": "A folder name is required."}), 400
+        name = data["name"].strip()
+        description = data.get("description", "")
+        if not name or len(name) > 120:
+            return jsonify({"error": "Folder name must be between 1 and 120 characters."}), 400
+        if not isinstance(description, str) or len(description) > 500:
+            return jsonify({"error": "Folder description must be at most 500 characters."}), 400
+
+        folder_id = secrets.token_urlsafe(12)
+        metadata.create_public_folder(folder_id, name, description.strip())
+        metadata.log_event("PUBLIC_FOLDER_CREATE", details="Public folder created")
+        return jsonify({
+            "folder_id": folder_id,
+            "name": name,
+            "description": description.strip(),
+            "created_at": metadata.get_public_folder(folder_id)["created_at"],
+        }), 201
+
+    @app.route("/api/folders/<folder_id>/files", methods=["POST"])
+    def add_file_to_public_folder(folder_id):
+        if not is_admin_authorized():
+            return authorization_error()
+        data = request.get_json(silent=True)
+        cid = data.get("cid") if isinstance(data, dict) else None
+        if not isinstance(cid, str) or not cid.strip():
+            return jsonify({"error": "A file CID is required."}), 400
+        cid = cid.strip()
+        if metadata.get_public_folder(folder_id) is None:
+            return jsonify({"error": "Public folder not found."}), 404
+        file_info = metadata.get_file_info(cid)
+        if file_info is None or file_info.get("space_id"):
+            return jsonify({"error": "Public file not found."}), 404
+        if not metadata.add_file_to_public_folder(folder_id, cid):
+            return jsonify({"error": "File is already in this folder."}), 409
+        metadata.log_event("PUBLIC_FOLDER_FILE_ADD", cid, details="File added to a public folder")
+        return jsonify({"folder_id": folder_id, "cid": cid}), 201
+
+    @app.route("/api/folders/<folder_id>/files/<cid>", methods=["DELETE"])
+    def remove_file_from_public_folder(folder_id, cid):
+        if not is_admin_authorized():
+            return authorization_error()
+        if not metadata.remove_file_from_public_folder(folder_id, cid):
+            return jsonify({"error": "Folder file not found."}), 404
+        metadata.log_event("PUBLIC_FOLDER_FILE_REMOVE", cid, details="File removed from a public folder")
+        return jsonify({"folder_id": folder_id, "cid": cid})
+
+    @app.route("/api/folders/<folder_id>", methods=["DELETE"])
+    def delete_public_folder(folder_id):
+        if not is_admin_authorized():
+            return authorization_error()
+        if not metadata.delete_public_folder(folder_id):
+            return jsonify({"error": "Public folder not found."}), 404
+        metadata.log_event("PUBLIC_FOLDER_DELETE", details="Public folder deleted")
+        return jsonify({
+            "folder_id": folder_id,
+            "message": "Folder deleted. Its files remain in the public library.",
+        })
 
     @app.route("/api/check-hash", methods=["POST"])
     def check_file_hash():
@@ -1119,11 +994,7 @@ def create_app(
         info = metadata.get_file_info(cid)
         if info is None:
             return jsonify({"error": "File not found"}), 404
-        if info.get("space_id"):
-            _, access = get_space_access(info["space_id"])
-            if access not in ("admin", "writer") and not is_admin_authorized():
-                return authorization_error()
-        elif not is_admin_authorized():
+        if not is_admin_authorized():
             return authorization_error()
         manifest = metadata.get_manifest(cid)
         if manifest is None:
