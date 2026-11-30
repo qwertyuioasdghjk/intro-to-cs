@@ -102,6 +102,16 @@ class TestWebApp(unittest.TestCase):
         self.assertIn(b"Check file hash", page.data)
         self.assertIn(b"/api/check-hash", script.data)
 
+    def test_dashboard_includes_app_invite_token_support(self):
+        self.app.config["DCAS_APP_TOKEN"] = "test-app-token"
+
+        page = self.client.get("/")
+        script = self.client.get("/static/app.js")
+
+        self.assertIn(b'name="dcas-app-token-required" content="true"', page.data)
+        self.assertIn(b"dcas.app-token", script.data)
+        self.assertIn(b'headers.set("X-App-Token", token)', script.data)
+
     def test_public_folders_are_admin_managed_searchable_and_non_destructive(self):
         denied = self.client.post("/api/folders", json={"name": "Research"})
         self.assertEqual(denied.status_code, 401)

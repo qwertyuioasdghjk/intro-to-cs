@@ -3,9 +3,10 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#101b2d">
+  <meta name="theme-color" content="#09111f">
   <meta name="description" content="Manage distributed files and verify their integrity with DCAS.">
   <meta name="dcas-max-upload-bytes" content="{{ config['MAX_CONTENT_LENGTH'] }}">
+  <meta name="dcas-app-token-required" content="{{ 'true' if config['DCAS_APP_TOKEN'] else 'false' }}">
   <meta name="dcas-access-token-required" content="{{ 'true' if config['DCAS_ACCESS_TOKEN'] else 'false' }}">
   <title>DCAS — Distributed storage</title>
   <link rel="stylesheet" href="{{ url_for('static', filename='app.css') }}">

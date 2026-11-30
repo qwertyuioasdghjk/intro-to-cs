@@ -7,23 +7,41 @@ const activityList = $("#activity-list");
 const fileDialog = $("#file-dialog");
 const toastRegion = $("#toast-region");
 const ADMIN_SESSION_KEY = "dcas.admin-token";
+const APP_SESSION_KEY = "dcas.app-token";
 let allFiles = [];
 let allPublicFolders = [];
 let selectedFile = null;
 let refreshInProgress = false;
+let appAuthRejected = false;
 let adminAuthorized = false;
 let adminConfigured = false;
 let chaosEnabled = false;
 let networkStatus = null;
 let dashboardLoaded = false;
 const MAX_UPLOAD_BYTES = Number(document.querySelector('meta[name="dcas-max-upload-bytes"]')?.content) || 25 * 1024 * 1024;
+const APP_TOKEN_REQUIRED = document.querySelector('meta[name="dcas-app-token-required"]')?.content === "true";
 const ACCESS_TOKEN_REQUIRED = document.querySelector('meta[name="dcas-access-token-required"]')?.content === "true";
 
 async function api(path, options = {}) {
-  const response = await fetch(path, options);
+  const headers = new Headers(options.headers || {});
+  if (APP_TOKEN_REQUIRED) {
+    if (appAuthRejected) throw new Error("The app invite code was rejected. Reload the page to try again.");
+    let token = window.sessionStorage.getItem(APP_SESSION_KEY);
+    if (!token) {
+      token = window.prompt("Enter the DCAS app invite code.")?.trim() || "";
+      if (!token) throw new Error("An app invite code is required.");
+      window.sessionStorage.setItem(APP_SESSION_KEY, token);
+    }
+    headers.set("X-App-Token", token);
+  }
+  const response = await fetch(path, { ...options, headers });
   const contentType = response.headers.get("content-type") || "";
   const payload = contentType.includes("application/json") ? await response.json() : null;
   if (!response.ok) {
+    if (response.status === 401 && payload?.error === "A valid app invite code is required.") {
+      window.sessionStorage.removeItem(APP_SESSION_KEY);
+      appAuthRejected = true;
+    }
     throw new Error(payload?.error || payload?.message || `Request failed (${response.status})`);
   }
   return payload;
