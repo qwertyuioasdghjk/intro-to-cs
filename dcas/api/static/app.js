@@ -1,18 +1,34 @@
 "use strict";
 
 const $ = (selector, root = document) => root.querySelector(selector);
+const filesGrid = $("#files-grid");
 const filesBody = $("#files-body");
+const filesTableWrap = $("#files-table-wrap");
 const nodeGrid = $("#node-grid");
 const activityList = $("#activity-list");
 const fileDialog = $("#file-dialog");
+const uploadDialog = $("#upload-dialog");
+const adminDialog = $("#admin-dialog");
+const inspectorPanel = $("#inspector-panel");
+const contextMenu = $("#file-context-menu");
+const newMenu = $("#new-menu");
 const toastRegion = $("#toast-region");
+
 const ADMIN_SESSION_KEY = "dcas.admin-token";
 const APP_SESSION_KEY = "dcas.app-token";
+const THEME_STORAGE_KEY = "dcas.theme";
+const MAX_UPLOAD_BYTES = Number(document.querySelector('meta[name="dcas-max-upload-bytes"]')?.content) || 25 * 1024 * 1024;
+const APP_TOKEN_REQUIRED = document.querySelector('meta[name="dcas-app-token-required"]')?.content === "true";
+const ACCESS_TOKEN_REQUIRED = document.querySelector('meta[name="dcas-access-token-required"]')?.content === "true";
+
 let allFiles = [];
 let allPublicFolders = [];
 let selectedFile = null;
+let pendingUploadFile = null;
+let viewMode = "grid";
+let activeNav = "home";
+let contextTargetFile = null;
 let refreshInProgress = false;
-let appAuthRejected = false;
 let adminAuthorized = false;
 let adminConfigured = false;
 let chaosEnabled = false;
@@ -22,11 +38,10 @@ let blockchainStatusLoaded = false;
 let walletProvider = null;
 let walletAddress = "";
 let walletChainId = null;
+let dashboardLoaded = false;
+let appAuthRejected = false;
 const injectedWallets = new Map();
 const walletProvidersWithListeners = new WeakSet();
-let dashboardLoaded = false;
-const MAX_UPLOAD_BYTES = Number(document.querySelector('meta[name="dcas-max-upload-bytes"]')?.content) || 25 * 1024 * 1024;
-const APP_TOKEN_REQUIRED = document.querySelector('meta[name="dcas-app-token-required"]')?.content === "true";
 
 function isPublicWalletApi(path, options) {
   const pathname = new URL(path, window.location.origin).pathname;
@@ -97,9 +112,18 @@ function formatDate(value) {
   return new Intl.DateTimeFormat(undefined, { dateStyle: "medium" }).format(date);
 }
 
-function shorten(value, length = 15) {
+function shorten(value, length = 12) {
   if (!value || value.length <= length * 2 + 3) return value || "—";
   return `${value.slice(0, length)}...${value.slice(-length)}`;
+}
+
+function getFileCategory(filename = "") {
+  const ext = filename.includes(".") ? filename.split(".").pop().toLowerCase() : "";
+  if (["png", "jpg", "jpeg", "gif", "webp", "svg", "bmp"].includes(ext)) return { key: "image", badge: "IMG", cls: "image", ext: ext || "img" };
+  if (["mp4", "mov", "avi", "mkv", "mp3", "wav", "ogg"].includes(ext)) return { key: "media", badge: "VID", cls: "media", ext: ext || "media" };
+  if (["py", "js", "ts", "json", "csv", "html", "css", "xml", "yml", "yaml", "sql", "bin"].includes(ext)) return { key: "code", badge: "DAT", cls: "code", ext: ext || "data" };
+  if (["txt", "md", "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx"].includes(ext)) return { key: "document", badge: "DOC", cls: "doc", ext: ext || "doc" };
+  return { key: "other", badge: "FILE", cls: "other", ext: ext || "file" };
 }
 
 function showToast(message, isError = false) {
@@ -108,10 +132,47 @@ function showToast(message, isError = false) {
   window.setTimeout(() => toast.remove(), 4200);
 }
 
+function setLoading(button, loading, label) {
+  if (!button) return;
+  if (loading) {
+    button.dataset.originalLabel = button.textContent;
+    button.textContent = label;
+    button.disabled = true;
+  } else {
+    button.textContent = button.dataset.originalLabel || label;
+    button.disabled = false;
+  }
+}
+
+function promptForAccessToken(message) {
+  let token = window.sessionStorage.getItem("dcas.access-token");
+  if (!token) {
+    token = window.prompt(message)?.trim() || "";
+    if (token) window.sessionStorage.setItem("dcas.access-token", token);
+  }
+  if (!token) throw new Error("An authorization token is required for this action.");
+  return token;
+}
+
 function adminHeaders() {
   const token = window.sessionStorage.getItem(ADMIN_SESSION_KEY);
   if (!token || !adminAuthorized) throw new Error("Unlock Admin Mode to perform this action.");
   return { "X-Admin-Token": token };
+}
+
+function accessHeaders() {
+  if (!ACCESS_TOKEN_REQUIRED) return {};
+  return { "X-Access-Token": promptForAccessToken("Enter the DCAS access token.") };
+}
+
+function needsAppInvite() {
+  return APP_TOKEN_REQUIRED && !window.sessionStorage.getItem(APP_SESSION_KEY);
+}
+
+function appInviteMessage() {
+  return appAuthRejected
+    ? "The app invite code was rejected. Reload the page to try again."
+    : "Select Refresh dashboard to enter the app invite code and browse this content.";
 }
 
 function walletAddressLabel(address) {
@@ -130,6 +191,7 @@ function walletOnRegistryChain() {
 function uploadRegistrationMode() {
   if (walletAddress && walletOnRegistryChain()) return "wallet";
   if (adminAuthorized && (!blockchainStatus?.enabled || blockchainStatus.signer_available)) return "admin";
+  if (!blockchainStatus?.enabled && ACCESS_TOKEN_REQUIRED) return "access";
   return null;
 }
 
@@ -144,8 +206,45 @@ function renderWalletProviders() {
     providerList.append(option);
   }
   if (!providerList.childElementCount) {
-    providerList.append(node("div", "empty-state", "No injected wallets were detected. Install MetaMask, Rabby, Brave, or Coinbase Wallet, then retry."));
+    providerList.append(node("div", "empty-state", "No injected wallets detected. Install MetaMask, Rabby, Brave, or Coinbase Wallet, then retry."));
   }
+}
+
+function renderUploadAccess() {
+  const prompt = $("#upload-access-prompt");
+  const uploadButton = $("#upload-submit");
+  const textButton = $("#text-submit");
+  if (!prompt || !uploadButton || !textButton) return;
+  const mode = uploadRegistrationMode();
+  if (mode === "wallet") {
+    prompt.textContent = `Connected ${walletAddressLabel(walletAddress)}. Public uploads will be registered by your wallet on chain ${blockchainStatus.chain_id}.`;
+    prompt.className = "wallet-upload-prompt ready";
+  } else if (mode === "admin") {
+    prompt.textContent = blockchainStatus?.enabled
+      ? "Admin is unlocked. Public uploads will use the server's Admin-signed registry fallback."
+      : "Admin is unlocked. Uploads can be stored, but no blockchain registry is configured.";
+    prompt.className = "wallet-upload-prompt ready";
+  } else if (mode === "access") {
+    prompt.textContent = "An access token is required to store files. Uploads will not be registered on-chain.";
+    prompt.className = "wallet-upload-prompt";
+  } else if (!blockchainStatusLoaded) {
+    prompt.textContent = "Checking blockchain registry status…";
+    prompt.className = "wallet-upload-prompt";
+  } else if (blockchainStatus?.error) {
+    prompt.textContent = `Could not check blockchain registry status: ${blockchainStatus.error}`;
+    prompt.className = "wallet-upload-prompt warning";
+  } else if (walletAddress && blockchainStatus?.enabled && !walletOnRegistryChain()) {
+    prompt.textContent = `Switch your connected wallet to chain ${blockchainStatus.chain_id}, or unlock Admin Mode, to register public files.`;
+    prompt.className = "wallet-upload-prompt warning";
+  } else if (blockchainStatus?.enabled) {
+    prompt.textContent = "Connect a browser wallet to register public files, or unlock Admin Mode for the optional server-signed fallback.";
+    prompt.className = "wallet-upload-prompt";
+  } else {
+    prompt.textContent = "Unlock Admin Mode to upload. Browsing, searching, downloading, and verification remain open.";
+    prompt.className = "wallet-upload-prompt warning";
+  }
+  uploadButton.disabled = !mode;
+  textButton.disabled = !mode;
 }
 
 function renderWalletState() {
@@ -158,12 +257,13 @@ function renderWalletState() {
   const switchButton = $("#wallet-switch-chain");
   const disconnectButton = $("#wallet-disconnect");
   if (walletAddress) {
-    const chainText = blockchainStatus?.enabled
+    chainStatus.textContent = blockchainStatus?.enabled
       ? walletOnRegistryChain()
         ? `Connected ${walletAddressLabel(walletAddress)} on chain ${blockchainStatus.chain_id}.`
         : `Connected ${walletAddressLabel(walletAddress)} on chain ${walletChainId ?? "unknown"}. Switch to chain ${blockchainStatus.chain_id} to register.`
-      : `Connected ${walletAddressLabel(walletAddress)}. The server blockchain registry is unavailable.`;
-    chainStatus.textContent = chainText;
+      : blockchainStatus?.error
+        ? `Connected ${walletAddressLabel(walletAddress)}. Registry status failed: ${blockchainStatus.error}`
+        : `Connected ${walletAddressLabel(walletAddress)}. The server blockchain registry is unavailable.`;
     chainPill.classList.remove("hidden");
     chainPill.textContent = blockchainStatus?.enabled
       ? walletOnRegistryChain()
@@ -173,9 +273,11 @@ function renderWalletState() {
     chainPill.classList.toggle("warning", Boolean(blockchainStatus?.enabled && !walletOnRegistryChain()));
     disconnectButton.classList.remove("hidden");
   } else {
-    chainStatus.textContent = blockchainStatus?.enabled
-      ? `Connect an injected wallet to sign registrations on chain ${blockchainStatus.chain_id}.`
-      : "Connect an injected wallet. The server has not configured a blockchain registry yet.";
+    chainStatus.textContent = blockchainStatus?.error
+      ? `Registry status could not be loaded: ${blockchainStatus.error}`
+      : blockchainStatus?.enabled
+        ? `Connect an injected wallet to sign registrations on chain ${blockchainStatus.chain_id}.`
+        : "Connect an injected wallet. The server has not configured a blockchain registry yet.";
     chainPill.classList.add("hidden");
     chainPill.textContent = "";
     chainPill.classList.remove("warning");
@@ -187,37 +289,6 @@ function renderWalletState() {
   );
   renderWalletProviders();
   renderUploadAccess();
-}
-
-function renderUploadAccess() {
-  const prompt = $("#upload-access-prompt");
-  const uploadButton = $("#upload-submit");
-  const textButton = $("#text-form button[type='submit']");
-  if (!prompt || !uploadButton || !textButton) return;
-  const mode = uploadRegistrationMode();
-  if (mode === "wallet") {
-    prompt.textContent = `Connected ${walletAddressLabel(walletAddress)}. Public uploads will be registered by your wallet on chain ${blockchainStatus.chain_id}.`;
-    prompt.className = "wallet-upload-prompt ready";
-  } else if (mode === "admin") {
-    prompt.textContent = blockchainStatus?.enabled
-      ? "Admin is unlocked. Public uploads will use the server's Admin-signed registry fallback."
-      : "Admin is unlocked. Uploads can be stored, but no blockchain registry is configured.";
-    prompt.className = "wallet-upload-prompt ready";
-  } else if (!blockchainStatusLoaded) {
-    prompt.textContent = "Checking blockchain registry status…";
-    prompt.className = "wallet-upload-prompt";
-  } else if (walletAddress && blockchainStatus?.enabled && !walletOnRegistryChain()) {
-    prompt.textContent = `Switch your connected wallet to chain ${blockchainStatus.chain_id}, or unlock Admin Mode, to register public files.`;
-    prompt.className = "wallet-upload-prompt warning";
-  } else if (blockchainStatus?.enabled) {
-    prompt.textContent = "Connect a browser wallet to register public files, or unlock Admin Mode for the optional server-signed fallback.";
-    prompt.className = "wallet-upload-prompt";
-  } else {
-    prompt.textContent = "Public registration is unavailable because the server has no blockchain registry configured. Browsing, searching, downloading, and verification remain open.";
-    prompt.className = "wallet-upload-prompt warning";
-  }
-  uploadButton.disabled = !mode;
-  textButton.disabled = !mode;
 }
 
 function announceInjectedWallet(detail) {
@@ -333,7 +404,7 @@ async function syncWalletRegistration(cid, txHash) {
     if (confirmed.status !== "pending") return confirmed;
     await new Promise((resolve) => window.setTimeout(resolve, 1500));
   }
-  throw new Error("The transaction is mined, but the server RPC has not indexed it yet. Retry the upload to sync it.");
+  throw new Error("The transaction is mined, but the server RPC has not indexed it yet. Retry confirmation later.");
 }
 
 async function submitUploadForRegistration(path, payload) {
@@ -343,18 +414,21 @@ async function submitUploadForRegistration(path, payload) {
     await switchWalletNetwork();
     if (!walletOnRegistryChain()) throw new Error("Switch to the configured registry network before uploading.");
   }
+  const registrationMode = mode === "wallet" ? "wallet" : "admin";
   if (payload instanceof FormData) {
-    payload.append("registration_mode", mode);
+    payload.append("registration_mode", registrationMode);
     if (mode === "wallet") payload.append("wallet_address", walletAddress);
   } else {
-    payload.registration_mode = mode;
+    payload.registration_mode = registrationMode;
     if (mode === "wallet") payload.wallet_address = walletAddress;
   }
   const headers = mode === "admin"
     ? adminHeaders()
-    : payload instanceof FormData
-      ? {}
-      : { "Content-Type": "application/json" };
+    : mode === "access"
+      ? accessHeaders()
+      : payload instanceof FormData
+        ? {}
+        : { "Content-Type": "application/json" };
   const staged = await api(path, {
     method: "POST",
     headers,
@@ -376,13 +450,19 @@ async function submitUploadForRegistration(path, payload) {
     }]
   });
   await waitForWalletTransaction(txHash);
-  const confirmed = await syncWalletRegistration(staged.cid, txHash);
+  const confirmed = await syncWalletRegistration(staged.cid || transaction.dcas_cid, txHash);
   return { ...staged, ...confirmed };
 }
 
 window.addEventListener("eip6963:announceProvider", (event) => announceInjectedWallet(event.detail));
 window.dispatchEvent(new Event("eip6963:requestProvider"));
 registerLegacyInjectedWallets();
+
+function fileWithinUploadLimit(file) {
+  if (file.size <= MAX_UPLOAD_BYTES) return true;
+  showToast(`This file is larger than the ${formatBytes(MAX_UPLOAD_BYTES)} upload limit.`, true);
+  return false;
+}
 
 function renderAdminState() {
   const toggle = $("#admin-mode-toggle");
@@ -393,13 +473,17 @@ function renderAdminState() {
   $("#admin-unlock-form").classList.toggle("hidden", adminAuthorized);
   $("#admin-active-actions").classList.toggle("hidden", !adminAuthorized);
 
+  $("#public-folder-create-form").classList.toggle("hidden", !adminAuthorized);
+  $("#public-folder-add-form").classList.toggle("hidden", !adminAuthorized);
+  $("#ctx-delete-divider").classList.toggle("hidden", !adminAuthorized);
+  $("#ctx-delete-btn").classList.toggle("hidden", !adminAuthorized);
+
   if (dashboardLoaded) {
     renderFiles();
     renderPublicFolders();
     if (networkStatus) renderNetwork(networkStatus);
+    if (selectedFile) renderInspector(selectedFile);
   }
-  $("#public-folder-create-form").classList.toggle("hidden", !adminAuthorized);
-  $("#public-folder-add-form").classList.toggle("hidden", !adminAuthorized);
   renderCorruptChunkActions();
   renderUploadAccess();
 }
@@ -431,6 +515,11 @@ async function validateAdminToken(token, showError = false) {
 
 async function initializeAdminMode() {
   const token = window.sessionStorage.getItem(ADMIN_SESSION_KEY);
+  if (!token || (APP_TOKEN_REQUIRED && !window.sessionStorage.getItem(APP_SESSION_KEY))) {
+    adminAuthorized = false;
+    renderAdminState();
+    return;
+  }
   try {
     await validateAdminToken(token, Boolean(token));
   } catch (error) {
@@ -447,105 +536,205 @@ function lockAdminMode() {
   $("#admin-error").textContent = "";
   $("#admin-token-input").value = "";
   renderAdminState();
-  $("#admin-dialog").close();
+  adminDialog.close();
 }
 
-function fileWithinUploadLimit(file) {
-  if (file.size <= MAX_UPLOAD_BYTES) return true;
-  showToast(`This file is larger than the ${formatBytes(MAX_UPLOAD_BYTES)} upload limit.`, true);
-  return false;
-}
-
-function setLoading(button, loading, label) {
-  if (loading) {
-    button.dataset.originalLabel = button.textContent;
-    button.textContent = label;
-    button.disabled = true;
-  } else {
-    button.textContent = button.dataset.originalLabel || label;
-    button.disabled = false;
-  }
-}
-
-function renderFiles(files = allFiles) {
-  filesBody.replaceChildren();
-  $("#files-count").textContent = String(allFiles.length);
+function getFilteredFiles() {
   const query = $("#search-input").value.trim().toLowerCase();
-  const visibleFiles = files.filter((file) => (
-    !query || [file.filename, file.cid, file.owner].some((value) => String(value || "").toLowerCase().includes(query))
-  ));
+  const typeFilter = $("#filter-type").value;
+  const ownerFilter = $("#filter-owner").value;
+  const sortBy = $("#sort-by").value;
+
+  const filtered = allFiles.filter((file) => {
+    const matchesQuery = !query || [file.filename, file.cid, file.owner].some((v) => String(v || "").toLowerCase().includes(query));
+    const category = getFileCategory(file.filename || "");
+    const matchesType = typeFilter === "all" || category.key === typeFilter;
+    const matchesOwner = ownerFilter === "all" || (file.owner || "system") === ownerFilter;
+    return matchesQuery && matchesType && matchesOwner;
+  });
+
+  filtered.sort((a, b) => {
+    if (sortBy === "name") return String(a.filename || "").localeCompare(String(b.filename || ""));
+    if (sortBy === "size") return (Number(b.total_size) || 0) - (Number(a.total_size) || 0);
+    return String(b.created_at || "").localeCompare(String(a.created_at || ""));
+  });
+
+  return {
+    visibleFiles: filtered,
+    hasActiveFilter: Boolean(query || typeFilter !== "all" || ownerFilter !== "all")
+  };
+}
+
+function populateOwnerFilter() {
+  const select = $("#filter-owner");
+  const current = select.value;
+  const owners = Array.from(new Set(allFiles.map((f) => f.owner || "system"))).sort();
+  select.replaceChildren(node("option", "", "All owners"));
+  select.firstElementChild.value = "all";
+  for (const owner of owners) {
+    const opt = node("option", "", owner);
+    opt.value = owner;
+    select.append(opt);
+  }
+  select.value = owners.includes(current) ? current : "all";
+}
+
+function openContextMenu(file, triggerButton) {
+  contextTargetFile = file;
+  const rect = triggerButton.getBoundingClientRect();
+  contextMenu.classList.remove("hidden");
+  const menuRect = contextMenu.getBoundingClientRect();
+  const left = Math.min(window.innerWidth - menuRect.width - 12, Math.max(12, rect.right - menuRect.width));
+  const top = Math.min(window.innerHeight - menuRect.height - 12, rect.bottom + 6);
+  contextMenu.style.left = `${left}px`;
+  contextMenu.style.top = `${top}px`;
+}
+
+function closeMenus() {
+  contextMenu.classList.add("hidden");
+  newMenu.classList.add("hidden");
+  $("#new-button").setAttribute("aria-expanded", "false");
+}
+
+function selectFile(file, openDrawer = false) {
+  selectedFile = file;
+  renderFiles();
+  renderInspector(file);
+  if (openDrawer) toggleInspector(true);
+}
+
+function renderFiles() {
+  $("#files-count").textContent = String(allFiles.length);
+  const { visibleFiles, hasActiveFilter } = getFilteredFiles();
+  const query = $("#search-input").value.trim();
+
+  filesGrid.classList.toggle("hidden", viewMode !== "grid");
+  filesTableWrap.classList.toggle("hidden", viewMode !== "list");
+
+  filesGrid.replaceChildren();
+  filesBody.replaceChildren();
 
   if (!visibleFiles.length) {
+    const emptyText = needsAppInvite()
+      ? appInviteMessage()
+      : hasActiveFilter
+        ? "No files match your current search or filters."
+        : "No public files stored yet. Click '+ New' or drop a file anywhere here.";
+    filesGrid.append(node("div", "empty-state", emptyText));
+
     const row = node("tr");
-    const cell = node("td", "table-message", query ? "No files match your search." : "No public files stored yet. Upload a file to get started.");
+    const cell = node("td", "table-message", emptyText);
     cell.colSpan = 5;
     row.append(cell);
     filesBody.append(row);
   } else {
     for (const file of visibleFiles) {
-      const row = node("tr");
+      const cat = getFileCategory(file.filename || "");
+      const isSelected = selectedFile?.cid === file.cid;
+
+      const card = node("article", `file-card${isSelected ? " selected" : ""}`);
+      card.addEventListener("click", (event) => {
+        if (event.target.closest(".more-btn")) return;
+        selectFile(file);
+      });
+      card.addEventListener("dblclick", () => openFile(file));
+
+      const head = node("div", "file-card-head");
+      const badge = node("span", `file-type-badge ${cat.cls}`, cat.badge);
+      const name = node("span", "file-card-name", file.filename || "Unnamed file");
+      name.title = file.filename || "";
+      const more = node("button", "more-btn", "⋮");
+      more.type = "button";
+      more.setAttribute("aria-label", `Actions for ${file.filename || "file"}`);
+      more.addEventListener("click", (event) => {
+        event.stopPropagation();
+        selectFile(file);
+        openContextMenu(file, more);
+      });
+      head.append(badge, name, more);
+
+      const preview = node("div", "file-card-preview");
+      const extPill = node("span", "preview-ext", cat.ext);
+      const cidText = node("div", "preview-cid", shorten(file.cid, 11));
+      cidText.title = file.cid || "";
+      const metaRow = node("div", "preview-meta-row");
+      metaRow.append(
+        node("span", "", `${formatBytes(file.total_size)}`),
+        node("span", "", `${file.owner || "system"} · ${formatDate(file.created_at)}`)
+      );
+      preview.append(extPill, cidText, metaRow);
+
+      card.append(head, preview);
+      filesGrid.append(card);
+
+      const row = node("tr", isSelected ? "selected" : "");
+      row.addEventListener("click", (event) => {
+        if (event.target.closest("button")) return;
+        selectFile(file);
+      });
+      row.addEventListener("dblclick", () => openFile(file));
+
       const fileCell = node("td");
       const fileIdentity = node("div", "file-cell");
-      const fileIcon = node("span", "file-icon", "▤");
-      fileIcon.setAttribute("aria-hidden", "true");
+      const listBadge = node("span", `file-type-badge ${cat.cls}`, cat.badge);
       const fileText = node("span");
       const fileButton = node("button", "file-link", file.filename || "Unnamed file");
       fileButton.type = "button";
-      fileButton.title = file.filename || "";
       fileButton.addEventListener("click", () => openFile(file));
       const cid = node("span", "file-cid", shorten(file.cid, 10));
       cid.title = file.cid || "";
       fileText.append(fileButton, cid);
-      fileIdentity.append(fileIcon, fileText);
+      fileIdentity.append(listBadge, fileText);
       fileCell.append(fileIdentity);
 
-      const sizeCell = node("td", "", formatBytes(file.total_size));
       const ownerCell = node("td");
       ownerCell.append(node("span", "owner-pill", file.owner || "system"));
+      const sizeCell = node("td", "", formatBytes(file.total_size));
       const dateCell = node("td", "", formatDate(file.created_at));
+
       const actionsCell = node("td");
-      const action = node("button", "row-action", "↗");
-      action.type = "button";
-      action.setAttribute("aria-label", `View ${file.filename || "file"} details`);
-      action.title = "View details and verify";
-      action.addEventListener("click", () => openFile(file));
       const rowActions = node("div", "file-row-actions");
-      rowActions.append(action);
+      const inspectBtn = node("button", "row-action", "Details");
+      inspectBtn.type = "button";
+      inspectBtn.addEventListener("click", () => openFile(file));
+      rowActions.append(inspectBtn);
       if (adminAuthorized) {
         const deleteButton = node("button", "row-action row-action-delete", "Delete");
         deleteButton.type = "button";
-        deleteButton.setAttribute("aria-label", `Delete ${file.filename || "file"}`);
         deleteButton.title = "Delete file";
         deleteButton.addEventListener("click", () => deleteFile(file));
         rowActions.append(deleteButton);
       }
+      const rowMore = node("button", "more-btn", "⋮");
+      rowMore.type = "button";
+      rowMore.setAttribute("aria-label", `More actions for ${file.filename || "file"}`);
+      rowMore.addEventListener("click", (event) => {
+        event.stopPropagation();
+        openContextMenu(file, rowMore);
+      });
+      rowActions.append(rowMore);
       actionsCell.append(rowActions);
-      row.append(fileCell, sizeCell, ownerCell, dateCell, actionsCell);
+
+      row.append(fileCell, ownerCell, sizeCell, dateCell, actionsCell);
       filesBody.append(row);
     }
   }
 
-  $("#files-summary").textContent = query
+  $("#files-summary").textContent = hasActiveFilter
     ? `Showing ${visibleFiles.length} of ${allFiles.length} files`
     : `${allFiles.length} ${allFiles.length === 1 ? "file" : "files"} in public library`;
   $("#clear-search").classList.toggle("hidden", !query);
+  $("#reset-filters").classList.toggle("hidden", !hasActiveFilter);
 }
 
 function renderPublicFolders() {
   const folderList = $("#public-folder-list");
   const query = $("#public-folder-search").value.trim().toLowerCase();
   const visibleFolders = allPublicFolders.flatMap((folder) => {
-    const folderMatches = [folder.name, folder.description]
-      .some((value) => String(value || "").toLowerCase().includes(query));
-    const matchingFiles = (folder.files || []).filter((file) => (
-      [file.filename, file.cid]
-        .some((value) => String(value || "").toLowerCase().includes(query))
-    ));
+    const folderMatches = [folder.name, folder.description].some((v) => String(v || "").toLowerCase().includes(query));
+    const matchingFiles = (folder.files || []).filter((f) => [f.filename, f.cid].some((v) => String(v || "").toLowerCase().includes(query)));
     if (query && !folderMatches && !matchingFiles.length) return [];
-    return [{
-      ...folder,
-      visibleFiles: folderMatches || !query ? folder.files || [] : matchingFiles
-    }];
+    return [{ ...folder, visibleFiles: folderMatches || !query ? folder.files || [] : matchingFiles }];
   });
 
   folderList.replaceChildren();
@@ -554,7 +743,11 @@ function renderPublicFolders() {
     folderList.append(node(
       "div",
       "empty-state",
-      query ? "No public folders or files match your search." : "No public folders have been created yet."
+      needsAppInvite()
+        ? appInviteMessage()
+        : query
+          ? "No public folders or files match your search."
+          : "No public folders have been created yet."
     ));
   } else {
     for (const folder of visibleFolders) {
@@ -564,11 +757,7 @@ function renderPublicFolders() {
       info.append(
         node("h3", "public-folder-title", folder.name),
         node("p", "public-folder-description", folder.description || "No description provided."),
-        node(
-          "div",
-          "public-folder-meta",
-          `${folder.file_count} ${folder.file_count === 1 ? "file" : "files"} · Created ${formatDate(folder.created_at)}`
-        )
+        node("div", "public-folder-meta", `${folder.file_count} ${folder.file_count === 1 ? "file" : "files"} · Created ${formatDate(folder.created_at)}`)
       );
       heading.append(info);
       if (adminAuthorized) {
@@ -633,9 +822,7 @@ function renderPublicFolderSelectors() {
     option.value = folder.folder_id;
     folderSelect.append(option);
   }
-  if (allPublicFolders.some((folder) => folder.folder_id === selectedFolder)) {
-    folderSelect.value = selectedFolder;
-  }
+  if (allPublicFolders.some((f) => f.folder_id === selectedFolder)) folderSelect.value = selectedFolder;
 
   const fileSelect = $("#public-folder-file-select");
   const selectedFileCid = fileSelect.value;
@@ -646,9 +833,7 @@ function renderPublicFolderSelectors() {
     option.value = file.cid;
     fileSelect.append(option);
   }
-  if (allFiles.some((file) => file.cid === selectedFileCid)) {
-    fileSelect.value = selectedFileCid;
-  }
+  if (allFiles.some((f) => f.cid === selectedFileCid)) fileSelect.value = selectedFileCid;
 }
 
 async function loadPublicFolders() {
@@ -657,9 +842,7 @@ async function loadPublicFolders() {
     allPublicFolders = Array.isArray(result.folders) ? result.folders : [];
     renderPublicFolders();
   } catch (error) {
-    $("#public-folder-list").replaceChildren(
-      node("div", "empty-state", `Could not load public folders: ${error.message}`)
-    );
+    $("#public-folder-list").replaceChildren(node("div", "empty-state", `Could not load public folders: ${error.message}`));
     $("#public-folder-summary").textContent = "Could not load public folders";
   }
 }
@@ -741,20 +924,21 @@ function renderNetwork(status) {
   const online = Number(status.online_nodes) || 0;
   const offline = Number(status.offline_nodes) || 0;
   const health = total ? Math.round((online / total) * 100) : 0;
+
   $("#stat-nodes").textContent = `${online} / ${total}`;
-  $("#stat-replication").textContent = `Replication factor ${status.replication_factor ?? "—"}`;
+  $("#stat-replication").textContent = `RF ${status.replication_factor ?? "—"}`;
   $("#stat-storage").textContent = formatBytes(status.total_used_bytes);
-  $("#stat-chunks").textContent = `${Number(status.total_chunks_stored) || 0} chunks across all nodes`;
-  $("#sidebar-health").textContent = total && online === total ? "All systems go" : `${health}% available`;
-  $("#sidebar-node-count").textContent = `${online} online · ${offline} offline`;
+  $("#stat-chunks").textContent = `(${Number(status.total_chunks_stored) || 0} chunks)`;
+
+  $("#sidebar-health").textContent = total && online === total ? "All nodes healthy" : `${health}% nodes online`;
+  $("#sidebar-storage-used").textContent = `${formatBytes(status.total_used_bytes)} used`;
+  $("#sidebar-node-count").textContent = `${online}/${total} online`;
   $("#health-bar").style.width = `${health}%`;
-  $("#network-summary").textContent = `${online} of ${total} nodes online · ${health}% available`;
-  const dot = $(".sidebar-network-heading .status-dot");
+  $("#network-summary").textContent = `${online} of ${total} nodes online · ${offline} offline`;
+
+  const dot = $(".sidebar-storage .status-dot");
   dot.classList.toggle("warning", online > 0 && online < total);
   dot.classList.toggle("offline", total > 0 && online === 0);
-  const summaryDot = $(".network-summary .status-dot");
-  summaryDot.classList.toggle("warning", online > 0 && online < total);
-  summaryDot.classList.toggle("offline", total > 0 && online === 0);
 
   nodeGrid.replaceChildren();
   const nodes = Array.isArray(status.nodes) ? status.nodes : [];
@@ -762,15 +946,15 @@ function renderNetwork(status) {
     nodeGrid.append(node("div", "empty-state", "No storage nodes are configured."));
     return;
   }
+
   for (const item of nodes) {
     const onlineNode = Boolean(item.is_online);
     const card = node("article", `node-card${onlineNode ? "" : " offline"}`);
-    const symbol = node("span", "node-symbol", "◈");
-    symbol.setAttribute("aria-hidden", "true");
+    const symbol = node("span", "node-symbol", onlineNode ? "◈" : "⚠");
     const info = node("div", "node-info");
     info.append(
       node("strong", "", item.node_id),
-      node("span", "", `${onlineNode ? "Online" : "Offline"} · ${item.chunk_count} ${item.chunk_count === 1 ? "chunk" : "chunks"} · ${formatBytes(item.used_space_bytes)}`)
+      node("span", "", `${onlineNode ? "Online" : "Offline"} · ${item.chunk_count} chunks · ${formatBytes(item.used_space_bytes)}`)
     );
     card.append(symbol, info);
     if (adminAuthorized && chaosEnabled) {
@@ -803,7 +987,13 @@ function renderCorruptChunkActions() {
 function renderActivity(logs) {
   activityList.replaceChildren();
   if (!logs.length) {
-    activityList.append(node("div", "empty-state", "No audit events yet. Upload or verify a file to see activity."));
+    activityList.append(node(
+      "div",
+      "empty-state",
+      needsAppInvite()
+        ? appInviteMessage()
+        : "No audit events yet. Upload or verify a file to see activity."
+    ));
     return;
   }
   const symbols = { UPLOAD: "↑", VERIFY: "✓", VERIFY_CHUNKS: "▦", VERIFY_MERKLE: "◇", AUDIT: "◎", RETRIEVE: "↓", DELETE: "−" };
@@ -811,7 +1001,6 @@ function renderActivity(logs) {
     const row = node("article", "activity-row");
     const status = String(event.status || "success").toLowerCase();
     const icon = node("span", `activity-symbol${status === "failure" ? " failure" : status === "warning" ? " warning" : ""}`, symbols[event.event_type] || "·");
-    icon.setAttribute("aria-hidden", "true");
     const type = node("span", "activity-type", String(event.event_type || "EVENT").replaceAll("_", " "));
     const detailText = event.details || event.filename || event.cid || "Network event";
     const detail = node("span", "activity-detail", detailText);
@@ -824,29 +1013,139 @@ function renderActivity(logs) {
   }
 }
 
-async function loadDashboard() {
+function renderInspector(file) {
+  const body = $("#inspector-body");
+  if (!file) {
+    $("#inspector-title").textContent = "Workspace details";
+    body.replaceChildren();
+    const empty = node("div", "inspector-empty");
+    empty.append(
+      node("div", "inspector-illustration", "▤"),
+      node("strong", "", "Select a file to inspect"),
+      node("p", "", "Click any file card or row to view its Content ID, SHA-256 fingerprint, Merkle root, and run integrity checks.")
+    );
+    body.append(empty);
+    return;
+  }
+
+  $("#inspector-title").textContent = file.filename || "File details";
+  body.replaceChildren();
+  const list = node("div", "inspector-meta-list");
+  const fields = [
+    ["Content ID (CID)", file.cid, true],
+    ["Size", formatBytes(file.total_size), false],
+    ["Chunks", String(file.chunk_count ?? "—"), false],
+    ["Owner", file.owner || "system", false],
+    ["Added", formatDate(file.created_at), false],
+    ["SHA-256", file.hash_digest || "Open Details for full hash", true]
+  ];
+  for (const [label, value, mono] of fields) {
+    const item = node("div", "inspector-item");
+    item.append(node("span", "", label), node("strong", mono ? "mono" : "", value || "—"));
+    list.append(item);
+  }
+
+  const actions = node("div", "inspector-actions");
+  const openBtn = node("button", "button button-primary", "Open details & verify");
+  openBtn.type = "button";
+  openBtn.addEventListener("click", () => openFile(file));
+
+  const dlLink = node("a", "button button-secondary", "↓ Download file");
+  dlLink.href = `/api/download/${encodeURIComponent(file.cid)}`;
+  dlLink.setAttribute("download", "");
+
+  actions.append(openBtn, dlLink);
+  if (adminAuthorized) {
+    const delBtn = node("button", "button button-danger", "Delete file");
+    delBtn.type = "button";
+    delBtn.addEventListener("click", () => deleteFile(file));
+    actions.append(delBtn);
+  }
+  body.append(list, actions);
+}
+
+function toggleInspector(forceState) {
+  const shouldOpen = forceState !== undefined ? forceState : inspectorPanel.classList.contains("hidden");
+  inspectorPanel.classList.toggle("hidden", !shouldOpen);
+  $("#inspector-toggle").setAttribute("aria-pressed", String(shouldOpen));
+}
+
+function applyActiveNav(nav) {
+  activeNav = nav;
+  document.querySelectorAll(".nav-link").forEach((link) => {
+    link.classList.toggle("active", link.dataset.nav === nav);
+  });
+
+  const titles = {
+    home: ["Distributed files.", "Public files are visible to all visitors and can be organized into searchable folders."],
+    files: ["Public files", "Browse, search, and verify public content-addressed files."],
+    folders: ["Public folders", "Discover curated collections of public files."],
+    "hash-check": ["Check file hash", "Compare a local file against public database records."],
+    network: ["Storage Nodes", "Monitor node health and fault tolerance across the network."],
+    activity: ["Activity", "Audit log of uploads, downloads, and verifications."]
+  };
+  const [title, subtitle] = titles[nav] || titles.home;
+  $("#workspace-title").textContent = title;
+  $("#current-section").textContent = subtitle;
+
+  $("#summary-strip").classList.toggle("hidden", nav !== "home");
+  $("#files-section").classList.toggle("hidden", nav !== "home" && nav !== "files");
+  $("#public-folders").classList.toggle("hidden", nav !== "home" && nav !== "folders");
+  $("#hash-check").classList.toggle("hidden", nav !== "home" && nav !== "hash-check");
+  $("#network-section").classList.toggle("hidden", nav !== "network");
+  $("#activity-section").classList.toggle("hidden", nav !== "home" && nav !== "activity");
+
+  $("#sidebar").classList.remove("open");
+  $("#sidebar-backdrop").classList.add("hidden");
+}
+
+async function loadDashboard(requestInvite = false) {
   if (refreshInProgress) return;
   refreshInProgress = true;
   try {
+    if (needsAppInvite() && !requestInvite) {
+      networkStatus = await api("/api/network/status");
+      renderNetwork(networkStatus);
+      allFiles = [];
+      allPublicFolders = [];
+      dashboardLoaded = true;
+      populateOwnerFilter();
+      renderFiles();
+      renderPublicFolders();
+      renderActivity([]);
+      $("#files-count").textContent = "—";
+      $("#public-folder-count").textContent = "—";
+      $("#stat-files").textContent = "—";
+      $("#stat-events").textContent = "—";
+      $("#files-summary").textContent = appInviteMessage();
+      $("#public-folder-summary").textContent = appInviteMessage();
+      return;
+    }
+
     const [fileData, networkData, auditData] = await Promise.all([
       api("/api/files"),
       api("/api/network/status"),
-      api("/api/audit-log?limit=8")
+      api("/api/audit-log?limit=12")
     ]);
     allFiles = Array.isArray(fileData.files) ? fileData.files : [];
     networkStatus = networkData;
     dashboardLoaded = true;
+    populateOwnerFilter();
     renderFiles();
     await loadPublicFolders();
     renderNetwork(networkData);
     $("#stat-files").textContent = String(fileData.count ?? allFiles.length);
     $("#stat-events").textContent = String(auditData.stats?.total_events ?? "—");
     renderActivity(Array.isArray(auditData.logs) ? auditData.logs : []);
+
+    if (selectedFile) {
+      const updated = allFiles.find((f) => f.cid === selectedFile.cid) || null;
+      selectedFile = updated;
+      renderInspector(updated);
+    }
   } catch (error) {
     showToast(`Could not load dashboard: ${error.message}`, true);
     $("#files-summary").textContent = "Could not load public library";
-    nodeGrid.replaceChildren(node("div", "empty-state", "Could not load storage node status."));
-    activityList.replaceChildren(node("div", "empty-state", "Could not load audit history."));
   } finally {
     refreshInProgress = false;
   }
@@ -864,9 +1163,26 @@ async function loadBlockchainStatus() {
 }
 
 function updateSelectedFile(file) {
-  selectedFile = file;
+  pendingUploadFile = file;
   $("#file-prompt").textContent = file.name;
   $("#file-hint").textContent = `${formatBytes(file.size)} · Ready to distribute`;
+}
+
+function openUploadModal(tab = "file") {
+  closeMenus();
+  switchUploadTab(tab);
+  uploadDialog.showModal();
+}
+
+function switchUploadTab(tab) {
+  document.querySelectorAll("[data-upload-tab]").forEach((btn) => {
+    const active = btn.dataset.uploadTab === tab;
+    btn.classList.toggle("active", active);
+    btn.setAttribute("aria-selected", String(active));
+  });
+  $("#upload-form").classList.toggle("hidden", tab !== "file");
+  $("#text-form").classList.toggle("hidden", tab !== "text");
+  $("#upload-dialog-title").textContent = tab === "file" ? "Upload file to DCAS" : "Create a text note";
 }
 
 async function openFile(file) {
@@ -881,6 +1197,7 @@ async function openFile(file) {
     const info = await api(`/api/file/${encodeURIComponent(file.cid)}`);
     selectedFile = { ...file, ...info };
     renderCorruptChunkActions();
+    renderInspector(selectedFile);
     const details = $("#file-details");
     details.replaceChildren();
     const fields = [
@@ -902,9 +1219,9 @@ async function openFile(file) {
   }
 }
 
-async function verifySelectedFile(kind, button) {
-  if (!selectedFile?.cid) return;
-  const cid = encodeURIComponent(selectedFile.cid);
+async function verifySelectedFile(kind, button, targetFile = selectedFile) {
+  if (!targetFile?.cid) return;
+  const cid = encodeURIComponent(targetFile.cid);
   const routes = {
     full: `/api/verify/${cid}`,
     chunks: `/api/verify/${cid}/chunks`,
@@ -922,29 +1239,30 @@ async function verifySelectedFile(kind, button) {
     ipfs: "IPFS verification"
   };
   setLoading(button, true, "Verifying…");
-  $("#verify-output").replaceChildren();
+  if (fileDialog.open) $("#verify-output").replaceChildren();
   try {
     const result = await api(routes[kind], { method: "POST" });
-    const passed = result.status === "PASSED" || result.status === "verified" || result.matches === true;
-    const display = node("div", `verify-result${passed ? "" : " fail"}`);
-    display.append(
-      node("span", "result-mark", passed ? "✓" : "!"),
-      node("span", ""),
-    );
-    const message = display.lastElementChild;
-    message.append(
-      node("strong", "", `${labels[kind]} ${passed ? "passed" : "failed"}`),
-      document.createElement("br"),
-      document.createTextNode(result.message || result.status || "Verification completed.")
-    );
-    if (result.elapsed_ms !== undefined) {
-      message.append(document.createElement("br"), document.createTextNode(`Completed in ${Number(result.elapsed_ms).toFixed(1)} ms`));
+    const passed = result.status === "PASSED"
+      || result.status === "verified"
+      || result.matches === true;
+    if (fileDialog.open) {
+      const display = node("div", `verify-result${passed ? "" : " fail"}`);
+      display.append(node("span", "result-mark", passed ? "✓" : "!"), node("span", ""));
+      const message = display.lastElementChild;
+      message.append(
+        node("strong", "", `${labels[kind]} ${passed ? "passed" : "failed"}`),
+        document.createElement("br"),
+        document.createTextNode(result.message || "Verification completed.")
+      );
+      if (result.elapsed_ms !== undefined) {
+        message.append(document.createElement("br"), document.createTextNode(`Completed in ${Number(result.elapsed_ms).toFixed(1)} ms`));
+      }
+      $("#verify-output").replaceChildren(display);
     }
-    $("#verify-output").replaceChildren(display);
-    showToast(`${labels[kind]} ${passed ? "passed" : "reported an issue"} for ${selectedFile.filename || "file"}.`, !passed);
+    showToast(`${labels[kind]} ${passed ? "passed" : "reported an issue"} for ${targetFile.filename || "file"}.`, !passed);
     await loadDashboard();
   } catch (error) {
-    $("#verify-output").textContent = `${labels[kind]} could not complete: ${error.message}`;
+    if (fileDialog.open) $("#verify-output").textContent = `${labels[kind]} could not complete: ${error.message}`;
     showToast(error.message, true);
   } finally {
     setLoading(button, false, "Verifying…");
@@ -994,7 +1312,11 @@ async function deleteFile(file) {
       method: "DELETE",
       headers: adminHeaders()
     });
-    if (selectedFile?.cid === file.cid && fileDialog.open) fileDialog.close();
+    if (selectedFile?.cid === file.cid) {
+      selectedFile = null;
+      renderInspector(null);
+      if (fileDialog.open) fileDialog.close();
+    }
     showToast(result.message || `${filename} deleted.`);
     await loadDashboard();
   } catch (error) {
@@ -1002,32 +1324,84 @@ async function deleteFile(file) {
   }
 }
 
+// ── Event Listeners ──
+$("#new-button").addEventListener("click", (event) => {
+  event.stopPropagation();
+  const isOpen = !newMenu.classList.contains("hidden");
+  closeMenus();
+  if (!isOpen) {
+    newMenu.classList.remove("hidden");
+    $("#new-button").setAttribute("aria-expanded", "true");
+  }
+});
+
+document.querySelectorAll("[data-open-upload]").forEach((btn) => {
+  btn.addEventListener("click", () => openUploadModal(btn.dataset.openUpload));
+});
+
+document.querySelectorAll("[data-upload-tab]").forEach((btn) => {
+  btn.addEventListener("click", () => switchUploadTab(btn.dataset.uploadTab));
+});
+
+$("#close-upload-dialog").addEventListener("click", () => uploadDialog.close());
+$("#cancel-upload").addEventListener("click", () => uploadDialog.close());
+$("#cancel-text").addEventListener("click", () => uploadDialog.close());
+uploadDialog.addEventListener("click", (event) => {
+  if (event.target === uploadDialog) uploadDialog.close();
+});
+
 $("#file-input").addEventListener("change", (event) => {
   const [file] = event.target.files;
   if (file) updateSelectedFile(file);
 });
 
-const dropzone = $("#dropzone");
+const modalDropzone = $("#modal-dropzone");
 for (const eventName of ["dragenter", "dragover"]) {
-  dropzone.addEventListener(eventName, (event) => {
+  modalDropzone.addEventListener(eventName, (event) => {
     event.preventDefault();
-    dropzone.classList.add("drag-over");
+    modalDropzone.classList.add("drag-over");
   });
 }
 for (const eventName of ["dragleave", "drop"]) {
-  dropzone.addEventListener(eventName, (event) => {
+  modalDropzone.addEventListener(eventName, (event) => {
     event.preventDefault();
-    dropzone.classList.remove("drag-over");
+    modalDropzone.classList.remove("drag-over");
   });
 }
-dropzone.addEventListener("drop", (event) => {
+modalDropzone.addEventListener("drop", (event) => {
   const [file] = event.dataTransfer?.files || [];
   if (file) updateSelectedFile(file);
 });
 
+const workspaceSurface = $("#dropzone");
+const dropOverlay = $("#drop-overlay");
+let dragDepth = 0;
+workspaceSurface.addEventListener("dragenter", (event) => {
+  if (!event.dataTransfer?.types?.includes("Files")) return;
+  event.preventDefault();
+  dragDepth += 1;
+  dropOverlay.classList.remove("hidden");
+});
+workspaceSurface.addEventListener("dragover", (event) => {
+  if (!event.dataTransfer?.types?.includes("Files")) return;
+  event.preventDefault();
+});
+workspaceSurface.addEventListener("dragleave", () => {
+  dragDepth = Math.max(0, dragDepth - 1);
+  if (dragDepth === 0) dropOverlay.classList.add("hidden");
+});
+workspaceSurface.addEventListener("drop", (event) => {
+  if (!event.dataTransfer?.files?.length) return;
+  event.preventDefault();
+  dragDepth = 0;
+  dropOverlay.classList.add("hidden");
+  updateSelectedFile(event.dataTransfer.files[0]);
+  openUploadModal("file");
+});
+
 $("#upload-form").addEventListener("submit", async (event) => {
   event.preventDefault();
-  const file = selectedFile || $("#file-input").files[0];
+  const file = pendingUploadFile || $("#file-input").files[0];
   if (!file) {
     showToast("Choose a file before uploading.", true);
     return;
@@ -1041,15 +1415,16 @@ $("#upload-form").addEventListener("submit", async (event) => {
     formData.append("owner", $("#owner-input").value.trim() || "system");
     formData.append("tags", JSON.stringify($("#tags-input").value.split(",").map((tag) => tag.trim()).filter(Boolean)));
     const result = await submitUploadForRegistration("/api/upload", formData);
-    showToast(`${result.filename} stored successfully. CID: ${result.cid}${result.blockchain?.registered_by ? ` Owner: ${walletAddressLabel(result.blockchain.registered_by)}` : ""}`);
+    showToast(`${result.filename} uploaded. CID: ${shorten(result.cid, 10)}${result.blockchain?.registered_by ? ` Owner: ${walletAddressLabel(result.blockchain.registered_by)}` : ""}`);
     event.target.reset();
     $("#owner-input").value = "system";
     $("#file-prompt").replaceChildren(
       document.createTextNode("Drop a file here, or "),
-      node("span", "", "browse")
+      node("span", "", "browse from computer")
     );
-    $("#file-hint").textContent = "Any file type · Stored across your network";
-    selectedFile = null;
+    $("#file-hint").textContent = "Any file type · Automatically split and replicated";
+    pendingUploadFile = null;
+    uploadDialog.close();
     await loadDashboard();
   } catch (error) {
     showToast(`Upload failed: ${error.message}`, true);
@@ -1066,16 +1441,17 @@ $("#text-form").addEventListener("submit", async (event) => {
     showToast("Enter some text before saving your note.", true);
     return;
   }
-  const button = event.submitter;
+  const button = $("#text-submit");
   setLoading(button, true, "Saving…");
   try {
     const result = await submitUploadForRegistration("/api/upload/text", {
       content,
       filename: $("#text-filename").value.trim() || "note.txt",
-      owner: $("#owner-input").value.trim() || "system"
+      owner: $("#text-owner").value.trim() || "system"
     });
-    showToast(`${result.filename} stored successfully. CID: ${result.cid}`);
+    showToast(`${result.filename} saved. CID: ${shorten(result.cid, 10)}`);
     $("#text-content").value = "";
+    uploadDialog.close();
     await loadDashboard();
   } catch (error) {
     showToast(`Could not save note: ${error.message}`, true);
@@ -1085,15 +1461,6 @@ $("#text-form").addEventListener("submit", async (event) => {
   }
 });
 
-$("#search-input").addEventListener("input", () => renderFiles());
-$("#public-folder-search").addEventListener("input", renderPublicFolders);
-$("#public-folder-create-form").addEventListener("submit", createPublicFolder);
-$("#public-folder-add-form").addEventListener("submit", addPublicFileToFolder);
-$("#clear-search").addEventListener("click", (event) => {
-  event.preventDefault();
-  $("#search-input").value = "";
-  renderFiles();
-});
 $("#hash-check-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   const file = $("#hash-check-file").files[0];
@@ -1101,7 +1468,6 @@ $("#hash-check-form").addEventListener("submit", async (event) => {
     showToast("Choose a file to check.", true);
     return;
   }
-
   const button = $("#hash-check-submit");
   setLoading(button, true, "Checking…");
   const output = $("#hash-check-output");
@@ -1143,7 +1509,42 @@ $("#hash-check-form").addEventListener("submit", async (event) => {
     setLoading(button, false, "Check database hash");
   }
 });
-$("#refresh-button").addEventListener("click", () => loadDashboard());
+
+$("#search-input").addEventListener("input", () => renderFiles());
+$("#public-folder-search").addEventListener("input", renderPublicFolders);
+$("#public-folder-create-form").addEventListener("submit", createPublicFolder);
+$("#public-folder-add-form").addEventListener("submit", addPublicFileToFolder);
+$("#filter-type").addEventListener("change", () => renderFiles());
+$("#filter-owner").addEventListener("change", () => renderFiles());
+$("#sort-by").addEventListener("change", () => renderFiles());
+
+$("#clear-search").addEventListener("click", () => {
+  $("#search-input").value = "";
+  renderFiles();
+});
+$("#reset-filters").addEventListener("click", () => {
+  $("#search-input").value = "";
+  $("#filter-type").value = "all";
+  $("#filter-owner").value = "all";
+  renderFiles();
+});
+
+document.querySelectorAll("[data-view-mode]").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    viewMode = btn.dataset.viewMode;
+    document.querySelectorAll("[data-view-mode]").forEach((b) => {
+      const active = b.dataset.viewMode === viewMode;
+      b.classList.toggle("active", active);
+      b.setAttribute("aria-pressed", String(active));
+    });
+    renderFiles();
+  });
+});
+
+$("#inspector-toggle").addEventListener("click", () => toggleInspector());
+$("#inspector-btn").addEventListener("click", () => toggleInspector());
+$("#close-inspector").addEventListener("click", () => toggleInspector(false));
+
 $("#wallet-connect-button").addEventListener("click", async () => {
   if (!injectedWallets.size) {
     window.dispatchEvent(new Event("eip6963:requestProvider"));
@@ -1163,7 +1564,8 @@ $("#wallet-disconnect").addEventListener("click", () => {
   $("#wallet-dialog").close();
   showToast("Wallet disconnected from this DCAS page.");
 });
-const adminDialog = $("#admin-dialog");
+
+$("#refresh-button").addEventListener("click", () => loadDashboard(true));
 $("#admin-mode-toggle").addEventListener("click", () => {
   $("#admin-token-input").value = "";
   renderAdminState();
@@ -1193,6 +1595,7 @@ $("#admin-unlock-form").addEventListener("submit", async (event) => {
 $("#admin-cancel-button").addEventListener("click", () => adminDialog.close());
 $("#admin-active-cancel-button").addEventListener("click", () => adminDialog.close());
 $("#admin-lock-button").addEventListener("click", lockAdminMode);
+
 $(".close-dialog").addEventListener("click", () => fileDialog.close());
 fileDialog.addEventListener("click", (event) => {
   if (event.target === fileDialog) fileDialog.close();
@@ -1202,17 +1605,77 @@ $(".dialog-actions").addEventListener("click", (event) => {
   if (button) verifySelectedFile(button.dataset.verify, button);
 });
 
+contextMenu.addEventListener("click", async (event) => {
+  const btn = event.target.closest("[data-ctx-action]");
+  if (!btn || !contextTargetFile) return;
+  const target = contextTargetFile;
+  const action = btn.dataset.ctxAction;
+  closeMenus();
+  if (action === "details") openFile(target);
+  if (action === "download") window.location.href = `/api/download/${encodeURIComponent(target.cid)}`;
+  if (action === "verify") verifySelectedFile("full", null, target);
+  if (action === "copy-cid") {
+    try {
+      await navigator.clipboard.writeText(target.cid || "");
+      showToast("Content ID copied to clipboard.");
+    } catch {
+      showToast(`CID: ${target.cid}`);
+    }
+  }
+  if (action === "delete") deleteFile(target);
+});
+
+document.addEventListener("click", (event) => {
+  if (!event.target.closest("#file-context-menu") && !event.target.closest("#new-menu") && !event.target.closest("#new-button")) {
+    closeMenus();
+  }
+});
+
 document.querySelectorAll(".nav-link").forEach((link) => {
-  link.addEventListener("click", () => {
-    document.querySelectorAll(".nav-link").forEach((item) => item.classList.remove("active"));
-    link.classList.add("active");
-    const icon = link.querySelector(".nav-icon");
-    $("#current-section").textContent = link.textContent.replace(icon?.textContent || "", "").trim();
+  link.addEventListener("click", (event) => {
+    event.preventDefault();
+    applyActiveNav(link.dataset.nav || "home");
   });
 });
 
-initializeAdminMode().finally(() => {
-  loadBlockchainStatus();
+$("#summary-nodes-btn").addEventListener("click", () => applyActiveNav("network"));
+
+$("#mobile-menu-btn").addEventListener("click", () => {
+  $("#sidebar").classList.add("open");
+  $("#sidebar-backdrop").classList.remove("hidden");
+});
+$("#sidebar-backdrop").addEventListener("click", () => {
+  $("#sidebar").classList.remove("open");
+  $("#sidebar-backdrop").classList.add("hidden");
+});
+
+function applyTheme(theme) {
+  const isDark = theme === "dark";
+  document.documentElement.dataset.theme = isDark ? "dark" : "light";
+  const themeMeta = document.querySelector('meta[name="theme-color"]');
+  if (themeMeta) themeMeta.setAttribute("content", isDark ? "#0a0a0a" : "#ffffff");
+  const toggle = $("#theme-toggle");
+  if (toggle) {
+    toggle.textContent = isDark ? "☀ Light" : "☾ Night";
+    toggle.setAttribute("aria-pressed", String(isDark));
+    toggle.title = isDark ? "Switch to Light Mode" : "Switch to Night Mode";
+  }
+  try {
+    window.localStorage.setItem(THEME_STORAGE_KEY, isDark ? "dark" : "light");
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+$("#theme-toggle")?.addEventListener("click", () => {
+  const current = document.documentElement.dataset.theme === "dark" ? "dark" : "light";
+  applyTheme(current === "dark" ? "light" : "dark");
+});
+
+applyTheme(window.localStorage.getItem(THEME_STORAGE_KEY) || "light");
+applyActiveNav("home");
+Promise.all([initializeAdminMode(), loadBlockchainStatus()]).finally(() => {
+  renderWalletState();
   loadDashboard();
   window.setInterval(loadDashboard, 30000);
 });

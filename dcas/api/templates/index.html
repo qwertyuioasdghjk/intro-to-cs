@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#09111f">
+  <meta name="theme-color" content="#ffffff">
   <meta name="description" content="Manage distributed files and verify their integrity with DCAS.">
   <meta name="dcas-max-upload-bytes" content="{{ config['MAX_CONTENT_LENGTH'] }}">
   <meta name="dcas-app-token-required" content="{{ 'true' if config['DCAS_APP_TOKEN'] else 'false' }}">
@@ -14,238 +14,429 @@
 </head>
 <body>
   <div class="app-shell">
-    <aside class="sidebar">
-      <a class="brand" href="#overview" aria-label="DCAS home">
-        <span class="brand-mark" aria-hidden="true">D</span>
-        <span><strong>DCAS</strong><small>Distributed storage</small></span>
-      </a>
+    <div class="sidebar-backdrop hidden" id="sidebar-backdrop"></div>
 
-      <div class="sidebar-label">WORKSPACE</div>
+    <aside class="sidebar" id="sidebar" aria-label="Sidebar">
+      <div class="sidebar-top">
+        <a class="brand" href="#home" data-nav="home" aria-label="DCAS home">
+          <span class="brand-logo" aria-hidden="true">
+            <svg viewBox="0 0 100 100" width="34" height="34" fill="none" xmlns="http://www.w3.org/2000/svg">
+              <polygon points="24,18 45,5 45,20 30,29" fill="#525252"/>
+              <polygon points="45,5 84,28 71,36 45,20" fill="#171717"/>
+              <polygon points="84,28 84,72 71,65 71,36" fill="#737373"/>
+              <polygon points="84,72 46,95 46,80 71,65" fill="#262626"/>
+              <polygon points="46,95 25,83 35,74 46,80" fill="#0a0a0a"/>
+              <polygon points="12,20 25,28 25,74 12,82" fill="#404040"/>
+              <polygon points="12,82 36,61 42,68 18,89" fill="#171717"/>
+              <polygon points="12,20 19,11 71,45 71,59 12,25" fill="#0a0a0a"/>
+              <polygon points="12,20 19,11 71,45 64,51" fill="#8a8a8a"/>
+            </svg>
+          </span>
+          <span class="brand-text">
+            <strong>DCAS</strong>
+            <small>STORAGE</small>
+          </span>
+        </a>
+      </div>
+
+      <div class="new-action-wrap">
+        <button class="new-fab" id="new-button" type="button" aria-haspopup="menu" aria-expanded="false">
+          <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+            <path d="M12 5v14M5 12h14" stroke="currentColor" stroke-width="2.2" stroke-linecap="square"/>
+          </svg>
+          <span>New</span>
+        </button>
+
+        <div class="dropdown-menu hidden" id="new-menu" role="menu" aria-label="Create or upload">
+          <button class="menu-item" type="button" role="menuitem" data-open-upload="file">
+            <span class="menu-icon">↑</span>
+            <span>File upload</span>
+          </button>
+          <button class="menu-item" type="button" role="menuitem" data-open-upload="text">
+            <span class="menu-icon">✎</span>
+            <span>New text note</span>
+          </button>
+        </div>
+      </div>
+
       <nav class="main-nav" aria-label="Main navigation">
-        <a class="nav-link active" href="#overview"><span class="nav-icon">⌂</span>Overview</a>
-        <a class="nav-link" href="#files"><span class="nav-icon">▤</span>Public files</a>
-        <a class="nav-link" href="#public-folders"><span class="nav-icon">▱</span>Public folders</a>
-        <a class="nav-link" href="#network"><span class="nav-icon">◈</span>Network</a>
-        <a class="nav-link" href="#activity"><span class="nav-icon">◷</span>Activity</a>
+        <a class="nav-link active" href="#home" data-nav="home">
+          <span class="nav-icon" aria-hidden="true">⌂</span>
+          <span>Home</span>
+        </a>
+        <a class="nav-link" href="#files" data-nav="files">
+          <span class="nav-icon" aria-hidden="true">▤</span>
+          <span>Public files</span>
+        </a>
+        <a class="nav-link" href="#public-folders" data-nav="folders">
+          <span class="nav-icon" aria-hidden="true">▱</span>
+          <span>Public folders</span>
+        </a>
+        <a class="nav-link" href="#hash-check" data-nav="hash-check">
+          <span class="nav-icon" aria-hidden="true">#</span>
+          <span>Check file hash</span>
+        </a>
+        <a class="nav-link" href="#network" data-nav="network">
+          <span class="nav-icon" aria-hidden="true">◈</span>
+          <span>Storage Nodes</span>
+        </a>
+        <a class="nav-link" href="#activity" data-nav="activity">
+          <span class="nav-icon" aria-hidden="true">◷</span>
+          <span>Activity</span>
+        </a>
       </nav>
 
       <div class="sidebar-spacer"></div>
-      <div class="sidebar-network">
-        <div class="sidebar-network-heading"><span class="status-dot"></span> Network health</div>
-        <strong id="sidebar-health">Checking…</strong>
-        <span id="sidebar-node-count">Connecting to your nodes</span>
+
+      <div class="sidebar-storage">
+        <div class="storage-heading">
+          <span class="status-dot"></span>
+          <span>Network &amp; Storage</span>
+        </div>
+        <strong class="storage-health-title" id="sidebar-health">Checking…</strong>
         <div class="health-track"><span id="health-bar"></span></div>
+        <div class="storage-meta">
+          <span id="sidebar-storage-used">0 B stored</span>
+          <span id="sidebar-node-count">Connecting…</span>
+        </div>
+        <button class="sidebar-cta" type="button" data-open-upload="file">Upload file</button>
       </div>
-      <div class="sidebar-footer"><span class="brand-mark small">D</span><span>Content you can verify.</span></div>
     </aside>
 
-    <main class="main-content">
+    <div class="workspace-column">
       <header class="topbar">
-        <div class="breadcrumbs"><span>Workspace</span><span class="crumb-slash">/</span><strong id="current-section">Overview</strong></div>
+        <div class="topbar-left">
+          <button class="icon-button mobile-menu-btn" id="mobile-menu-btn" type="button" aria-label="Open navigation">☰</button>
+          <div class="global-search" role="search">
+            <span class="search-icon" aria-hidden="true">⌕</span>
+            <input id="search-input" type="search" placeholder="Search in DCAS (filename, owner, or CID…)" aria-label="Search files">
+            <button class="search-clear hidden" id="clear-search" type="button" aria-label="Clear search" title="Clear search">✕</button>
+          </div>
+        </div>
+
         <div class="topbar-actions">
+          <button class="theme-toggle" id="theme-toggle" type="button" aria-pressed="false" title="Switch to Night Mode">☾ Night</button>
           <button class="admin-mode-toggle" id="admin-mode-toggle" type="button" aria-pressed="false">Admin: Locked</button>
           <button class="wallet-connect-button" id="wallet-connect-button" type="button">Connect Wallet</button>
           <span class="wallet-chain-pill hidden" id="wallet-chain-pill" aria-live="polite"></span>
-          <span class="live-pill"><span class="status-dot"></span> Live network</span>
-          <button class="icon-button" id="refresh-button" type="button" aria-label="Refresh dashboard" title="Refresh dashboard">↻</button>
-          <span class="avatar" aria-label="DCAS workspace">D</span>
+          <span class="live-pill" title="Storage network status">
+            <span class="status-dot"></span>
+            <span class="live-pill-text">Live network</span>
+          </span>
+          <button class="icon-button" id="refresh-button" type="button" aria-label="Refresh dashboard" title="Refresh">↻</button>
+          <button class="icon-button" id="inspector-toggle" type="button" aria-label="Toggle details panel" aria-pressed="false" title="Details panel">ⓘ</button>
         </div>
       </header>
 
-      <div class="page-content">
-        <section class="welcome-row" id="overview">
-          <div>
-            <p class="eyebrow"><span class="eyebrow-line"></span> DECENTRALIZED CONTENT-ADDRESSED STORAGE</p>
-            <h1>Distributed files.<br><span>Distributed by design.</span></h1>
-            <p class="welcome-copy">Store once, verify anytime. Your content is split, fingerprinted, and replicated across your storage network.</p>
-          </div>
-          <div class="welcome-art" aria-hidden="true">
-            <div class="orbit orbit-one"></div>
-            <div class="orbit orbit-two"></div>
-            <div class="art-center"><span>DC</span><i></i></div>
-            <span class="orbit-node node-a"></span><span class="orbit-node node-b"></span><span class="orbit-node node-c"></span>
-          </div>
-        </section>
+      <div class="workspace-body">
+        <main class="workspace-surface" id="dropzone">
+          <span class="corner-mark tl" aria-hidden="true">+</span>
+          <span class="corner-mark tr" aria-hidden="true">+</span>
+          <span class="corner-mark bl" aria-hidden="true">+</span>
+          <span class="corner-mark br" aria-hidden="true">+</span>
 
-        <section class="stat-grid" aria-label="Storage summary">
-          <article class="stat-card">
-            <div class="stat-top"><span class="stat-icon mint">▤</span><span class="stat-label">Stored files</span></div>
-            <div class="stat-value" id="stat-files">—</div>
-            <div class="stat-foot">Content-addressed records</div>
-          </article>
-          <article class="stat-card">
-            <div class="stat-top"><span class="stat-icon violet">◫</span><span class="stat-label">Storage used</span></div>
-            <div class="stat-value" id="stat-storage">—</div>
-            <div class="stat-foot" id="stat-chunks">Across all storage nodes</div>
-          </article>
-          <article class="stat-card">
-            <div class="stat-top"><span class="stat-icon blue">◈</span><span class="stat-label">Nodes online</span></div>
-            <div class="stat-value" id="stat-nodes">—</div>
-            <div class="stat-foot" id="stat-replication">Network availability</div>
-          </article>
-          <article class="stat-card">
-            <div class="stat-top"><span class="stat-icon amber">◷</span><span class="stat-label">Audit events</span></div>
-            <div class="stat-value" id="stat-events">—</div>
-            <div class="stat-foot">Recorded verification history</div>
-          </article>
-        </section>
-
-        <section class="content-grid">
-          <article class="panel upload-panel" id="upload">
-            <div class="panel-heading">
-              <div>
-                <p class="eyebrow">ADD TO YOUR NETWORK</p>
-                <h2>Upload a file</h2>
-                <p class="welcome-copy">Public files are visible to all visitors and can be organized into searchable folders.</p>
-              </div>
-              <span class="heading-mark">01</span>
+          <div class="workspace-drop-overlay hidden" id="drop-overlay" aria-hidden="true">
+            <div class="drop-overlay-card">
+              <span class="drop-overlay-icon">↑</span>
+              <strong>Drop file to upload to DCAS</strong>
+              <small>Your file will be chunked, hashed, and replicated automatically</small>
             </div>
-            <p class="wallet-upload-prompt" id="upload-access-prompt" role="status" aria-live="polite">Checking public registration options…</p>
-            <form id="upload-form">
-              <label class="dropzone" id="dropzone" for="file-input">
-                <input id="file-input" name="file" type="file" required>
-                <span class="upload-icon" aria-hidden="true">↑</span>
-                <strong id="file-prompt">Drop a file here, or <span>browse</span></strong>
-                <small id="file-hint">Any file type · Stored across your network</small>
+          </div>
+
+          <div class="surface-header">
+            <div class="surface-title-group">
+              <div class="title-row">
+                <h1 class="workspace-title" id="workspace-title">Distributed files.</h1>
+                <span class="count-badge" id="files-count">0</span>
+              </div>
+              <p class="workspace-subtitle" id="current-section">Public files are visible to all visitors and can be organized into searchable folders.</p>
+            </div>
+
+            <div class="surface-controls">
+              <div class="view-switcher" role="group" aria-label="View layout">
+                <button class="view-btn" id="view-list-btn" type="button" data-view-mode="list" aria-pressed="false" title="List view">
+                  <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01" stroke-linecap="square"/></svg>
+                </button>
+                <button class="view-btn active" id="view-grid-btn" type="button" data-view-mode="grid" aria-pressed="true" title="Grid view">
+                  <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/></svg>
+                </button>
+              </div>
+              <button class="icon-button surface-info-btn" id="inspector-btn" type="button" aria-label="View details" title="View details">ⓘ</button>
+            </div>
+          </div>
+
+          <div class="filter-bar">
+            <div class="filter-chips">
+              <label class="chip-select">
+                <span>Type</span>
+                <select id="filter-type" aria-label="Filter by file type">
+                  <option value="all">All</option>
+                  <option value="document">Documents</option>
+                  <option value="image">Images</option>
+                  <option value="media">Audio &amp; Video</option>
+                  <option value="code">Code &amp; Data</option>
+                </select>
               </label>
-              <div class="form-row">
-                <label class="field-label" for="owner-input">Owner <span>Optional</span>
-                  <input id="owner-input" name="owner" type="text" value="system" maxlength="120" placeholder="e.g. your organization">
-                </label>
-                <label class="field-label" for="tags-input">Tags <span>Optional</span>
-                  <input id="tags-input" name="tags" type="text" placeholder="research, archive">
-                </label>
-              </div>
-              <button class="button button-primary upload-submit" id="upload-submit" type="submit"><span>＋</span> Add file to network</button>
-            </form>
-            <div class="upload-divider"><span>OR SAVE A NOTE</span></div>
-            <form id="text-form" class="text-form">
-              <label class="field-label" for="text-content">Text content</label>
-              <textarea id="text-content" rows="3" placeholder="Write or paste text to store…"></textarea>
-              <div class="text-form-bottom">
-                <input id="text-filename" type="text" maxlength="255" value="note.txt" aria-label="Note filename" placeholder="Filename">
-                <button class="button button-secondary" type="submit">Save note <span>↗</span></button>
-              </div>
-            </form>
-          </article>
 
-          <article class="panel files-panel" id="files">
-            <div class="panel-heading files-heading">
-              <div>
-                <p class="eyebrow">PUBLIC LIBRARY</p>
-                <h2>Public files <span class="count-badge" id="files-count">0</span></h2>
-                <p class="welcome-copy">Public files are visible to all visitors and can be organized into searchable folders.</p>
-              </div>
-              <div class="search-wrap"><span aria-hidden="true">⌕</span><input id="search-input" type="search" placeholder="Search files or CID…" aria-label="Search files"></div>
+              <label class="chip-select">
+                <span>Owner</span>
+                <select id="filter-owner" aria-label="Filter by owner">
+                  <option value="all">All owners</option>
+                </select>
+              </label>
+
+              <label class="chip-select">
+                <span>Sort</span>
+                <select id="sort-by" aria-label="Sort files">
+                  <option value="newest">Newest first</option>
+                  <option value="name">Name (A–Z)</option>
+                  <option value="size">Size (largest)</option>
+                </select>
+              </label>
             </div>
-            <div class="table-wrap">
+
+            <div class="quick-actions">
+              <button class="chip-btn chip-btn-primary" type="button" data-open-upload="file">＋ Upload file</button>
+              <button class="chip-btn" type="button" data-open-upload="text">✎ New note</button>
+            </div>
+          </div>
+
+          <section class="summary-strip" id="summary-strip" aria-label="Storage summary">
+            <div class="summary-pill">
+              <span class="summary-dot"></span>
+              <span>Files: <strong id="stat-files">—</strong></span>
+            </div>
+            <div class="summary-pill">
+              <span class="summary-dot green"></span>
+              <span>Used: <strong id="stat-storage">—</strong></span>
+              <small id="stat-chunks"></small>
+            </div>
+            <button class="summary-pill summary-pill-btn" type="button" id="summary-nodes-btn" title="Open Storage Nodes">
+              <span class="summary-dot teal"></span>
+              <span>Nodes: <strong id="stat-nodes">—</strong></span>
+              <small id="stat-replication"></small>
+              <span class="summary-arrow" aria-hidden="true">›</span>
+            </button>
+            <div class="summary-pill">
+              <span class="summary-dot amber"></span>
+              <span>Events: <strong id="stat-events">—</strong></span>
+            </div>
+          </section>
+
+          <section class="drive-section" id="files-section">
+            <div class="section-bar">
+              <div class="section-bar-left">
+                <h2>Public files</h2>
+                <span class="section-meta" id="files-summary">Loading public library…</span>
+              </div>
+              <button class="text-link hidden" id="reset-filters" type="button">Reset filters</button>
+            </div>
+
+            <div class="files-grid" id="files-grid"></div>
+
+            <div class="table-wrap hidden" id="files-table-wrap">
               <table class="data-table">
-                <thead><tr><th>FILE</th><th>SIZE</th><th>OWNER</th><th>ADDED</th><th><span class="visually-hidden">Actions</span></th></tr></thead>
-                <tbody id="files-body"><tr><td colspan="5" class="table-message">Loading public files…</td></tr></tbody>
+                <thead>
+                  <tr>
+                    <th>Name</th>
+                    <th>Owner</th>
+                    <th>Size</th>
+                    <th>Added</th>
+                    <th><span class="visually-hidden">Actions</span></th>
+                  </tr>
+                </thead>
+                <tbody id="files-body">
+                  <tr><td colspan="5" class="table-message">Loading public files…</td></tr>
+                </tbody>
               </table>
             </div>
-            <div class="panel-bottom"><span id="files-summary">Loading public library</span><a href="#files" id="clear-search" class="text-link hidden">Clear search</a></div>
-          </article>
-        </section>
+          </section>
 
-        <section class="panel public-folders-panel" id="public-folders">
-          <div class="panel-heading">
-            <div>
-              <p class="eyebrow">DISCOVERABLE CONTENT</p>
-              <h2>Public folders <span class="count-badge" id="public-folder-count">0</span></h2>
-              <p class="welcome-copy">Search folder names, descriptions, filenames, or CIDs. Admins create folders and add existing public files; everyone can browse them. Deleting a folder keeps its files.</p>
+          <section class="drive-section" id="public-folders">
+            <div class="section-bar">
+              <div class="section-bar-left">
+                <h2>Public folders <span class="count-badge" id="public-folder-count">0</span></h2>
+                <span class="section-meta" id="public-folder-summary">Loading folders</span>
+              </div>
+              <label class="inline-search" for="public-folder-search">
+                <span aria-hidden="true">⌕</span>
+                <input id="public-folder-search" type="search" placeholder="Search public folders…" aria-label="Search public folders and files">
+              </label>
             </div>
-            <label class="search-wrap" for="public-folder-search">
-              <span aria-hidden="true">⌕</span>
-              <input id="public-folder-search" type="search" placeholder="Search public folders…" aria-label="Search public folders and files">
-            </label>
-          </div>
-          <div class="folder-admin-controls">
-            <form id="public-folder-create-form" class="folder-admin-form hidden">
-              <h3>Create a public folder</h3>
-              <label class="field-label" for="public-folder-name">Folder name
-                <input id="public-folder-name" name="name" type="text" maxlength="120" required placeholder="e.g. Climate research">
-              </label>
-              <label class="field-label" for="public-folder-description">Description <span>Optional</span>
-                <textarea id="public-folder-description" name="description" rows="2" maxlength="500" placeholder="What can visitors find here?"></textarea>
-              </label>
-              <button class="button button-primary" type="submit">＋ Create folder</button>
-            </form>
-            <form id="public-folder-add-form" class="folder-admin-form hidden">
-              <h3>Add an existing public file</h3>
-              <label class="field-label" for="public-folder-select">Folder
-                <select id="public-folder-select" required><option value="">Choose a folder</option></select>
-              </label>
-              <label class="field-label" for="public-folder-file-select">Public file
-                <select id="public-folder-file-select" required><option value="">Choose a file</option></select>
-              </label>
-              <button class="button button-secondary" type="submit">Add file to folder</button>
-            </form>
-          </div>
-          <div id="public-folder-list" class="public-folder-list" aria-live="polite">
-            <div class="empty-state">Loading public folders…</div>
-          </div>
-          <div class="panel-bottom"><span id="public-folder-summary">Loading folders</span></div>
-        </section>
 
-        <section class="panel hash-check-panel" id="hash-check">
-          <div class="panel-heading">
-            <div>
-              <p class="eyebrow">DATABASE INTEGRITY</p>
-              <h2>Check file hash</h2>
-              <p class="welcome-copy">Compare a local file's exact content hash with public file records in the database.</p>
+            <div class="folder-admin-controls">
+              <form id="public-folder-create-form" class="folder-admin-form hidden">
+                <h3>Create a public folder</h3>
+                <label class="field-label" for="public-folder-name">Folder name
+                  <input id="public-folder-name" name="name" type="text" maxlength="120" required placeholder="e.g. Climate research">
+                </label>
+                <label class="field-label" for="public-folder-description">Description <span>Optional</span>
+                  <textarea id="public-folder-description" name="description" rows="2" maxlength="500" placeholder="What can visitors find here?"></textarea>
+                </label>
+                <button class="button button-primary" type="submit">＋ Create folder</button>
+              </form>
+
+              <form id="public-folder-add-form" class="folder-admin-form hidden">
+                <h3>Add an existing public file</h3>
+                <label class="field-label" for="public-folder-select">Folder
+                  <select id="public-folder-select" required><option value="">Choose a folder</option></select>
+                </label>
+                <label class="field-label" for="public-folder-file-select">Public file
+                  <select id="public-folder-file-select" required><option value="">Choose a file</option></select>
+                </label>
+                <button class="button button-secondary" type="submit">Add file to folder</button>
+              </form>
+            </div>
+
+            <div id="public-folder-list" class="public-folder-list" aria-live="polite">
+              <div class="empty-state">Loading public folders…</div>
+            </div>
+          </section>
+
+          <section class="drive-section" id="hash-check">
+            <div class="section-bar">
+              <div class="section-bar-left">
+                <h2>Check file hash</h2>
+                <span class="section-meta">Compare a local file's exact content hash with public records in the database</span>
+              </div>
+            </div>
+            <form id="hash-check-form" class="hash-check-form">
+              <label class="field-label hash-file-field" for="hash-check-file">Choose a local file
+                <input id="hash-check-file" name="file" type="file" required>
+              </label>
+              <button class="button button-primary" id="hash-check-submit" type="submit">Check database hash</button>
+            </form>
+            <div id="hash-check-output" class="hash-check-output" role="status" aria-live="polite"></div>
+          </section>
+
+          <section class="drive-section hidden" id="network-section">
+            <div class="section-bar">
+              <div class="section-bar-left">
+                <h2>Storage Nodes</h2>
+                <span class="section-meta" id="network-summary">Loading node status…</span>
+              </div>
+            </div>
+            <div class="node-grid" id="node-grid">
+              <div class="empty-state">Connecting to storage nodes…</div>
+            </div>
+          </section>
+
+          <section class="drive-section" id="activity-section">
+            <div class="section-bar">
+              <div class="section-bar-left">
+                <h2>Recent Activity</h2>
+                <span class="section-meta">Latest verification &amp; network audit events</span>
+              </div>
+            </div>
+            <div class="activity-list" id="activity-list">
+              <div class="empty-state">Loading audit history…</div>
+            </div>
+          </section>
+        </main>
+
+        <aside class="inspector-panel hidden" id="inspector-panel" aria-label="Details and verification">
+          <div class="inspector-header">
+            <h2 id="inspector-title">Workspace details</h2>
+            <button class="icon-button close-inspector" id="close-inspector" type="button" aria-label="Close details panel">✕</button>
+          </div>
+          <div class="inspector-body" id="inspector-body">
+            <div class="inspector-empty">
+              <div class="inspector-illustration">▤</div>
+              <strong>Select a file to inspect</strong>
+              <p>Click any file card or row to view its Content ID, SHA-256 fingerprint, Merkle root, and run integrity checks.</p>
             </div>
           </div>
-          <form id="hash-check-form" class="hash-check-form">
-            <label class="field-label" for="hash-check-file">Choose a file
-              <input id="hash-check-file" name="file" type="file" required>
-            </label>
-            <button class="button button-secondary" id="hash-check-submit" type="submit">Check database hash</button>
-          </form>
-          <div id="hash-check-output" class="hash-check-output" role="status" aria-live="polite"></div>
-        </section>
-
-        <section class="panel network-panel" id="network">
-          <div class="panel-heading">
-            <div><p class="eyebrow">DISTRIBUTED INFRASTRUCTURE</p><h2>Storage network</h2></div>
-            <div class="network-summary"><span class="status-dot"></span><span id="network-summary">Loading node status…</span></div>
-          </div>
-          <div class="node-grid" id="node-grid"><div class="empty-state">Connecting to storage nodes…</div></div>
-        </section>
-
-        <section class="panel activity-panel" id="activity">
-          <div class="panel-heading">
-            <div><p class="eyebrow">TRANSPARENT BY DEFAULT</p><h2>Recent activity</h2></div>
-            <span class="activity-caption">Latest network events</span>
-          </div>
-          <div class="activity-list" id="activity-list"><div class="empty-state">Loading audit history…</div></div>
-        </section>
-
-        <footer class="page-footer"><span><span class="footer-mark">D</span> DCAS <span class="footer-divider">·</span> Decentralized Content-Addressed Storage</span><span>Integrity, built into every byte.</span></footer>
+        </aside>
       </div>
-    </main>
+    </div>
   </div>
 
-  <dialog class="detail-dialog" id="file-dialog" aria-labelledby="dialog-title">
+  <!-- Upload & Note Dialog -->
+  <dialog class="drive-dialog" id="upload-dialog" aria-labelledby="upload-dialog-title">
     <div class="dialog-header">
-      <div><p class="eyebrow">CONTENT DETAILS</p><h2 id="dialog-title">File details</h2></div>
-      <button class="icon-button close-dialog" type="button" aria-label="Close file details">×</button>
+      <div>
+        <p class="eyebrow">ADD TO DCAS</p>
+        <h2 id="upload-dialog-title">Upload to network</h2>
+      </div>
+      <button class="icon-button" id="close-upload-dialog" type="button" aria-label="Close upload dialog">✕</button>
+    </div>
+
+    <div class="dialog-tabs" role="tablist">
+      <button class="tab-btn active" type="button" role="tab" aria-selected="true" data-upload-tab="file">Upload file</button>
+      <button class="tab-btn" type="button" role="tab" aria-selected="false" data-upload-tab="text">New text note</button>
+    </div>
+
+    <div class="dialog-body">
+      <p class="wallet-upload-prompt" id="upload-access-prompt" role="status" aria-live="polite">Checking public registration options…</p>
+      <form id="upload-form">
+        <label class="modal-dropzone" id="modal-dropzone" for="file-input">
+          <input id="file-input" name="file" type="file" required>
+          <span class="upload-icon" aria-hidden="true">↑</span>
+          <strong id="file-prompt">Drop a file here, or <span>browse from computer</span></strong>
+          <small id="file-hint">Any file type · Automatically split and replicated</small>
+        </label>
+        <div class="form-row">
+          <label class="field-label" for="owner-input">Owner <span>Optional</span>
+            <input id="owner-input" name="owner" type="text" value="system" maxlength="120" placeholder="e.g. university">
+          </label>
+          <label class="field-label" for="tags-input">Tags <span>Optional</span>
+            <input id="tags-input" name="tags" type="text" placeholder="certificate, 2026">
+          </label>
+        </div>
+        <div class="modal-footer-actions">
+          <button class="button button-secondary" type="button" id="cancel-upload">Cancel</button>
+          <button class="button button-primary" id="upload-submit" type="submit">＋ Add file to network</button>
+        </div>
+      </form>
+
+      <form id="text-form" class="text-form hidden">
+        <label class="field-label" for="text-filename">Filename
+          <input id="text-filename" type="text" maxlength="255" value="note.txt" placeholder="Filename">
+        </label>
+        <label class="field-label" for="text-owner">Owner <span>Optional</span>
+          <input id="text-owner" type="text" maxlength="120" value="system" placeholder="e.g. system">
+        </label>
+        <label class="field-label" for="text-content">Text content
+          <textarea id="text-content" rows="5" placeholder="Write or paste text to store securely…"></textarea>
+        </label>
+        <div class="modal-footer-actions">
+          <button class="button button-secondary" type="button" id="cancel-text">Cancel</button>
+          <button class="button button-primary" id="text-submit" type="submit">Save note ↗</button>
+        </div>
+      </form>
+    </div>
+  </dialog>
+
+  <!-- File Details & Verification Dialog -->
+  <dialog class="drive-dialog detail-dialog" id="file-dialog" aria-labelledby="dialog-title">
+    <div class="dialog-header">
+      <div>
+        <p class="eyebrow">FILE DETAILS &amp; INTEGRITY</p>
+        <h2 id="dialog-title">File details</h2>
+      </div>
+      <button class="icon-button close-dialog" type="button" aria-label="Close file details">✕</button>
     </div>
     <div id="file-details" class="dialog-body"></div>
     <div id="chaos-actions" class="chaos-actions hidden" aria-label="Chaos simulation controls"></div>
     <div class="dialog-actions">
       <a class="button button-secondary" id="download-link" href="#" download>↓ Download</a>
       <button class="button button-secondary" data-verify="chunks" type="button">Verify chunks</button>
-      <button class="button button-primary" data-verify="full" type="button">Verify integrity <span>↗</span></button>
+      <button class="button button-secondary" data-verify="merkle" type="button">Merkle proof</button>
+      <button class="button button-secondary" data-verify="audit" type="button">Network audit</button>
       <button class="button button-secondary" data-verify="blockchain" type="button">Verify registry</button>
       <button class="button button-secondary" data-verify="ipfs" type="button">Verify IPFS</button>
+      <button class="button button-primary" data-verify="full" type="button">Verify integrity</button>
     </div>
     <div class="verify-output" id="verify-output" role="status" aria-live="polite"></div>
   </dialog>
 
-  <dialog class="detail-dialog admin-dialog" id="admin-dialog" aria-labelledby="admin-dialog-title">
+  <!-- Admin Mode Dialog -->
+  <dialog class="drive-dialog admin-dialog" id="admin-dialog" aria-labelledby="admin-dialog-title">
     <div class="dialog-header">
-      <div><p class="eyebrow">SERVER ADMINISTRATION</p><h2 id="admin-dialog-title">Admin Mode</h2></div>
+      <div>
+        <p class="eyebrow">SERVER ADMINISTRATION</p>
+        <h2 id="admin-dialog-title">Admin Mode</h2>
+      </div>
     </div>
     <form id="admin-unlock-form" class="admin-form">
       <label class="field-label" for="admin-token-input">Admin token
@@ -263,10 +454,33 @@
     </div>
   </dialog>
 
-  <dialog class="detail-dialog wallet-dialog" id="wallet-dialog" aria-labelledby="wallet-dialog-title">
+  <!-- Context Menu (3-dot actions) -->
+  <div class="dropdown-menu context-menu hidden" id="file-context-menu" role="menu" aria-label="File actions">
+    <button class="menu-item" type="button" role="menuitem" data-ctx-action="details">
+      <span class="menu-icon">ⓘ</span><span>Details &amp; verify</span>
+    </button>
+    <button class="menu-item" type="button" role="menuitem" data-ctx-action="download">
+      <span class="menu-icon">↓</span><span>Download</span>
+    </button>
+    <button class="menu-item" type="button" role="menuitem" data-ctx-action="verify">
+      <span class="menu-icon">✓</span><span>Quick verify integrity</span>
+    </button>
+    <button class="menu-item" type="button" role="menuitem" data-ctx-action="copy-cid">
+      <span class="menu-icon">⧉</span><span>Copy CID</span>
+    </button>
+    <div class="menu-divider" id="ctx-delete-divider"></div>
+    <button class="menu-item danger" id="ctx-delete-btn" type="button" role="menuitem" data-ctx-action="delete">
+      <span class="menu-icon">🗑</span><span>Delete file</span>
+    </button>
+  </div>
+
+  <dialog class="drive-dialog wallet-dialog" id="wallet-dialog" aria-labelledby="wallet-dialog-title">
     <div class="dialog-header">
-      <div><p class="eyebrow">USER-SIGNED REGISTRATION</p><h2 id="wallet-dialog-title">Connect a browser wallet</h2></div>
-      <button class="icon-button wallet-dialog-close" type="button" aria-label="Close wallet dialog">×</button>
+      <div>
+        <p class="eyebrow">USER-SIGNED REGISTRATION</p>
+        <h2 id="wallet-dialog-title">Connect a browser wallet</h2>
+      </div>
+      <button class="icon-button wallet-dialog-close" type="button" aria-label="Close wallet dialog">✕</button>
     </div>
     <div class="dialog-body">
       <p class="wallet-chain-status" id="wallet-chain-status" role="status" aria-live="polite">Choose a wallet provider to continue.</p>
