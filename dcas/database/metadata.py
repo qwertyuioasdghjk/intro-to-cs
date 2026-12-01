@@ -205,6 +205,25 @@ class MetadataStore:
             return json.loads(row["manifest_json"])
         return None
 
+    def update_manifest(self, manifest: dict, owner: str | None = None) -> bool:
+        """Update a manifest and, when supplied, its public owner."""
+        cid = manifest["cid"]["cid"]
+        cursor = self.conn.execute(
+            """
+            UPDATE files SET manifest_json = ?, owner = COALESCE(?, owner),
+                updated_at = ?
+            WHERE cid = ?
+            """,
+            (
+                json.dumps(manifest),
+                owner,
+                datetime.now(timezone.utc).isoformat(),
+                cid,
+            ),
+        )
+        self.conn.commit()
+        return cursor.rowcount > 0
+
     def update_shared_manifest(self, cid: str, manifest: dict) -> bool:
         """Update a shared manifest without changing its public CID."""
         cid_info = manifest["cid"]

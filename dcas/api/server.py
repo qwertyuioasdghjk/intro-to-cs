@@ -41,15 +41,40 @@ from functools import wraps
 from flask import Flask, jsonify, render_template, request, send_file
 from pymongo.errors import PyMongoError
 from werkzeug.exceptions import RequestEntityTooLarge
+from web3 import Web3
 
 from ..storage.network import StorageNetwork
 from ..verifier.verifier import IntegrityVerifier
 from ..database.metadata import MetadataStore
 from ..database.mongo_metadata import MongoMetadataStore
 from ..database.protocols import MetadataStoreProtocol
+from ..blockchain.registry import (
+    BlockchainRegistrationConflict,
+    BlockchainRegistry,
+    BlockchainRegistryError,
+    BlockchainTransactionPending,
+    BlockchainTransactionValidationError,
+)
 from ..core.hashing import HashAlgorithm, HashEngine
 from ..storage.encryption import StorageEncryptor, StorageEncryptionError
+from ..storage.ipfs import IPFSClient, IPFSStorageError
 from ..storage.por import PairingPoR
+
+RATE_GROUP_BY_ENDPOINT = {
+    "create_public_folder": "write",
+    "add_file_to_public_folder": "write",
+    "remove_file_from_public_folder": "write",
+    "delete_public_folder": "write",
+    "upload_file": "write",
+    "upload_text": "write",
+    "confirm_wallet_registration": "write",
+    "audit_file": "audit",
+    "verify_file": "audit",
+    "verify_chunks": "audit",
+    "verify_merkle": "audit",
+    "challenge_node": "challenge",
+    "get_audit_log": "audit",
+}
 
 
 def create_app(
@@ -60,6 +85,8 @@ def create_app(
     mongodb_uri: str | None = None,
     mongodb_database: str | None = None,
     node_urls: dict[str, str] | None = None,
+    blockchain_registry: BlockchainRegistry | None = None,
+    ipfs_client: IPFSClient | None = None,
 ) -> Flask:
     """
     Create and configure the Flask application.
@@ -131,6 +158,20 @@ def create_app(
     quota_lock = threading.Lock()
     app.extensions["dcas_rate_limit_buckets"] = rate_buckets
 
+    def is_public_wallet_request() -> bool:
+        if request.endpoint in {
+            "network_status",
+            "blockchain_status",
+            "confirm_wallet_registration",
+        }:
+            return True
+        if request.endpoint == "upload_file":
+            return request.form.get("registration_mode") == "wallet"
+        if request.endpoint == "upload_text":
+            data = request.get_json(silent=True)
+            return isinstance(data, dict) and data.get("registration_mode") == "wallet"
+        return False
+
     @app.errorhandler(RequestEntityTooLarge)
     def handle_payload_too_large(_error):
         return jsonify({"error": "File exceeds maximum upload size"}), 413
@@ -149,22 +190,8 @@ def create_app(
             request.path.startswith("/api/")
             and request.path != "/api/health"
             and bool(app_token)
+            and not is_public_wallet_request()
         )
-
-        rate_group_by_endpoint = {
-            "create_public_folder": "write",
-            "add_file_to_public_folder": "write",
-            "remove_file_from_public_folder": "write",
-            "delete_public_folder": "write",
-            "upload_file": "write",
-            "upload_text": "write",
-            "audit_file": "audit",
-            "verify_file": "audit",
-            "verify_chunks": "audit",
-            "verify_merkle": "audit",
-            "challenge_node": "challenge",
-            "get_audit_log": "audit",
-        }
         admin_status_token_supplied = (
             request.headers.get("X-Admin-Token") is not None
             or request.headers.get("Authorization", "").lower().startswith("bearer ")
@@ -176,7 +203,7 @@ def create_app(
             group = "admin_status"
             limit = app.config["DCAS_ADMIN_RATE_LIMIT"]
         else:
-            group = rate_group_by_endpoint.get(request.endpoint)
+            group = RATE_GROUP_BY_ENDPOINT.get(request.endpoint)
             if group is None:
                 return None
             if group == "write":
@@ -235,6 +262,7 @@ def create_app(
             app_token
             and request.path.startswith("/api/")
             and request.path != "/api/health"
+            and not is_public_wallet_request()
             and not hmac.compare_digest(
                 request.headers.get("X-App-Token", ""),
                 app_token,
@@ -283,12 +311,22 @@ def create_app(
         if mongodb_uri
         else MetadataStore(db_path)
     )
+    blockchain_registry = (
+        blockchain_registry
+        if blockchain_registry is not None
+        else BlockchainRegistry.from_env()
+    )
+    ipfs_api_url = os.environ.get("DCAS_IPFS_API_URL", "").strip()
+    if ipfs_client is None and ipfs_api_url:
+        ipfs_client = IPFSClient(ipfs_api_url)
     app.extensions["dcas"] = {
         "network": network,
         "storage_encryptor": storage_encryptor,
         "pairing_por": pairing_por,
         "verifier": verifier,
         "metadata": metadata,
+        "blockchain_registry": blockchain_registry,
+        "ipfs_client": ipfs_client,
     }
 
     @app.route("/")
@@ -403,6 +441,14 @@ def create_app(
             return jsonify({"error": "File not found"}), 404
         return None
 
+    def is_wallet_registration_pending(cid: str) -> bool:
+        manifest = metadata.get_manifest(cid)
+        registration = manifest.get("wallet_registration") if manifest else None
+        return (
+            isinstance(registration, dict)
+            and registration.get("status") == "pending"
+        )
+
     def retire_replaced_chunks(old_manifest: dict | None, cid: str):
         if old_manifest is None:
             return
@@ -418,14 +464,176 @@ def create_app(
                 )
         network.delete_file_chunks(old_manifest, referenced_hashes)
 
+    def upload_registration_error(mode: str, wallet_address: str):
+        if mode not in ("admin", "wallet"):
+            return jsonify({"error": "Registration mode must be 'admin' or 'wallet'."}), 400
+        registry = app.extensions["dcas"]["blockchain_registry"]
+        if registry is None:
+            if mode == "wallet":
+                return jsonify({"error": "The blockchain registry is not configured."}), 503
+            return None
+        if mode == "wallet":
+            if not Web3.is_address(wallet_address):
+                return jsonify({"error": "A valid connected wallet address is required."}), 400
+            return None
+        if not is_admin_authorized():
+            return authorization_error()
+        if not registry.signer_available:
+            return jsonify({
+                "error": "Admin-relayed registration requires DCAS_BLOCKCHAIN_PRIVATE_KEY."
+            }), 503
+        return None
+
+    def assert_upload_cid_owner(cid: str, mode: str, wallet_address: str):
+        registry = app.extensions["dcas"]["blockchain_registry"]
+        if mode != "wallet" or registry is None:
+            return None
+        try:
+            registry.check_cid_owner(cid, wallet_address)
+        except BlockchainRegistrationConflict as error:
+            return jsonify({"error": str(error)}), 409
+        except BlockchainRegistryError as error:
+            return jsonify({"error": str(error)}), 503
+        return None
+
+    def pin_manifest_to_ipfs(manifest: dict, encrypted_data: bytes | None = None):
+        client = app.extensions["dcas"]["ipfs_client"]
+        if client is None:
+            return None, None
+        if encrypted_data is None:
+            encrypted_data = network.retrieve_file(manifest)
+        if encrypted_data is None:
+            return None, (
+                jsonify({
+                    "error": "File is stored, but DCAS could not retrieve it to pin to IPFS.",
+                    "cid": manifest["cid"]["cid"],
+                    "retry_endpoint": f"/api/ipfs/pin/{manifest['cid']['cid']}",
+                }),
+                503,
+            )
+        try:
+            result = client.add_bytes(
+                encrypted_data,
+                filename=manifest.get("filename") or "encrypted-envelope.bin",
+            )
+            manifest["ipfs"] = {"cid": result["cid"], "size": result["size"]}
+            if not metadata.update_manifest(manifest):
+                return None, (
+                    jsonify({"error": "IPFS pin succeeded but manifest metadata could not be updated."}),
+                    500,
+                )
+            metadata.log_event(
+                "IPFS_PIN",
+                manifest["cid"]["cid"],
+                manifest.get("filename"),
+                f"Encrypted envelope pinned as {result['cid']}",
+            )
+            return result, None
+        except IPFSStorageError as error:
+            app.logger.exception("IPFS pin failed.")
+            return None, (
+                jsonify({
+                    "error": str(error),
+                    "cid": manifest["cid"]["cid"],
+                    "retry_endpoint": f"/api/ipfs/pin/{manifest['cid']['cid']}",
+                }),
+                503,
+            )
+
+    def complete_upload_registration(
+        manifest: dict,
+        mode: str,
+        wallet_address: str,
+    ):
+        registry = app.extensions["dcas"]["blockchain_registry"]
+        if registry is None:
+            return None, None
+        try:
+            if mode == "wallet":
+                result = registry.prepare_user_registration(manifest, wallet_address)
+                manifest["wallet_registration"] = {
+                    "status": "pending",
+                    "wallet_address": result["from"],
+                }
+                if not metadata.update_manifest(
+                    manifest,
+                    owner="Pending wallet registration",
+                ):
+                    return None, (
+                        jsonify({"error": "The staged wallet registration could not be saved."}),
+                        500,
+                    )
+                metadata.log_event(
+                    "BLOCKCHAIN_PREPARE",
+                    manifest["cid"]["cid"],
+                    manifest.get("filename"),
+                    f"Prepared user-signed registration for {result['from']}",
+                )
+                return result, None
+
+            result = registry.register_manifest(manifest)
+            result["owner"] = result.get("registered_by")
+            result["tx_hash"] = result.get("transaction_hash")
+            manifest["owner"] = result.get("registered_by")
+            manifest["blockchain"] = result
+            if not metadata.update_manifest(
+                manifest,
+                owner=result.get("registered_by"),
+            ):
+                return None, (
+                    jsonify({"error": "The blockchain transaction succeeded but its metadata could not be saved."}),
+                    500,
+                )
+            metadata.log_event(
+                "BLOCKCHAIN_REGISTER",
+                manifest["cid"]["cid"],
+                manifest.get("filename"),
+                f"Public file registered by {result.get('registered_by', 'Admin')}",
+            )
+            return result, None
+        except BlockchainRegistrationConflict as error:
+            return None, (jsonify({"error": str(error)}), 409)
+        except BlockchainTransactionValidationError as error:
+            return None, (jsonify({"error": str(error)}), 400)
+        except BlockchainRegistryError as error:
+            app.logger.exception("Blockchain registration failed.")
+            return None, (
+                jsonify({
+                    "error": str(error),
+                    "cid": manifest["cid"]["cid"],
+                    "retry_endpoint": f"/api/blockchain/register/{manifest['cid']['cid']}",
+                }),
+                503,
+            )
+
+    def add_upload_registration_result(response: dict, result: dict | None, mode: str):
+        if result is None:
+            return
+        if mode == "wallet":
+            response["wallet_registration"] = result
+            response["dcas_cid"] = result.get("dcas_cid")
+            response["ipfs_cid"] = result.get("ipfs_cid")
+            response["contract_address"] = result.get("contract_address")
+            response["abi"] = result.get("abi")
+            response["args"] = result.get("args")
+            response["data"] = result.get("data")
+            response["message"] = "File staged. Confirm the registration in your wallet."
+        else:
+            response["blockchain"] = result
+
     # ── Upload ──────────────────────────────────────────────────────
 
     @app.route("/api/upload", methods=["POST"])
     @serialize_quota_upload
     def upload_file():
         """Upload a file to the decentralized network."""
-        if not is_access_authorized():
+        registration_mode = request.form.get("registration_mode", "admin")
+        wallet_address = request.form.get("wallet_address", "").strip()
+        if registration_mode != "wallet" and not is_access_authorized():
             return authorization_error()
+        registration_error = upload_registration_error(registration_mode, wallet_address)
+        if registration_error:
+            return registration_error
         if "file" not in request.files:
             return jsonify({"error": "No file part in request"}), 400
 
@@ -433,7 +641,11 @@ def create_app(
         if file.filename == "":
             return jsonify({"error": "No selected file"}), 400
 
-        owner = request.form.get("owner", "system")
+        owner = (
+            "Pending wallet registration"
+            if registration_mode == "wallet"
+            else request.form.get("owner", "system")
+        )
         tags_str = request.form.get("tags", "[]")
         try:
             tags = json.loads(tags_str)
@@ -450,6 +662,13 @@ def create_app(
         old_manifest = metadata.get_manifest(source_cid.cid_string)
         if existing and existing.get("space_id"):
             return jsonify({"error": "This content belongs to a shared space and cannot be replaced"}), 409
+        ownership_error = assert_upload_cid_owner(
+            source_cid.cid_string,
+            registration_mode,
+            wallet_address,
+        )
+        if ownership_error:
+            return ownership_error
         if (
             old_manifest
             and old_manifest.get("storage_encrypted")
@@ -458,8 +677,23 @@ def create_app(
             and old_manifest["por"].get("scheme") == PairingPoR.SCHEME
         ):
             old_manifest["filename"] = file.filename
+            if registration_mode == "wallet":
+                old_manifest["wallet_registration"] = {
+                    "status": "pending",
+                    "wallet_address": wallet_address,
+                }
             metadata.store_manifest(old_manifest, owner=owner, tags=tags)
-            return jsonify({
+            ipfs_result, ipfs_error = pin_manifest_to_ipfs(old_manifest)
+            if ipfs_error:
+                return ipfs_error
+            blockchain_result, blockchain_error = complete_upload_registration(
+                old_manifest,
+                registration_mode,
+                wallet_address,
+            )
+            if blockchain_error:
+                return blockchain_error
+            response = {
                 "message": "File uploaded and distributed successfully.",
                 "cid": old_manifest["cid"]["cid"],
                 "hash_digest": old_manifest["cid"]["hash_digest"],
@@ -468,7 +702,11 @@ def create_app(
                 "chunk_count": old_manifest["chunk_count"],
                 "merkle_root": old_manifest["merkle_root"],
                 "replication_factor": old_manifest["replication_factor"],
-            }), 201
+            }
+            add_upload_registration_result(response, blockchain_result, registration_mode)
+            if ipfs_result is not None:
+                response["ipfs"] = ipfs_result
+            return jsonify(response), 201
 
         quota_failure = quota_error(
             len(file_data),
@@ -495,6 +733,11 @@ def create_app(
         manifest["storage_encrypted"] = True
         manifest["cid_hash_is_client_content"] = True
         manifest["source_fingerprint"] = source_fingerprint
+        if registration_mode == "wallet":
+            manifest["wallet_registration"] = {
+                "status": "pending",
+                "wallet_address": wallet_address,
+            }
 
         # Store manifest in metadata DB
         try:
@@ -504,7 +747,18 @@ def create_app(
             return jsonify({"error": "Upload failed while saving file metadata."}), 500
         retire_replaced_chunks(old_manifest, manifest["cid"]["cid"])
 
-        return jsonify({
+        ipfs_result, ipfs_error = pin_manifest_to_ipfs(manifest, stored_data)
+        if ipfs_error:
+            return ipfs_error
+        blockchain_result, blockchain_error = complete_upload_registration(
+            manifest,
+            registration_mode,
+            wallet_address,
+        )
+        if blockchain_error:
+            return blockchain_error
+
+        response = {
             "message": "File uploaded and distributed successfully.",
             "cid": manifest["cid"]["cid"],
             "hash_digest": manifest["cid"]["hash_digest"],
@@ -513,7 +767,11 @@ def create_app(
             "chunk_count": manifest["chunk_count"],
             "merkle_root": manifest["merkle_root"],
             "replication_factor": manifest["replication_factor"],
-        }), 201
+        }
+        add_upload_registration_result(response, blockchain_result, registration_mode)
+        if ipfs_result is not None:
+            response["ipfs"] = ipfs_result
+        return jsonify(response), 201
 
     # ── Upload raw text ─────────────────────────────────────────────
 
@@ -521,17 +779,29 @@ def create_app(
     @serialize_quota_upload
     def upload_text():
         """Upload text content directly."""
-        if not is_access_authorized():
-            return authorization_error()
         data = request.get_json(silent=True)
         if not isinstance(data, dict) or "content" not in data:
             return jsonify({"error": "Missing 'content' field"}), 400
+        registration_mode = data.get("registration_mode", "admin")
+        wallet_address = data.get("wallet_address", "")
+        if not isinstance(registration_mode, str) or not isinstance(wallet_address, str):
+            return jsonify({"error": "Invalid wallet registration options."}), 400
+        if registration_mode != "wallet" and not is_access_authorized():
+            return authorization_error()
+        wallet_address = wallet_address.strip()
+        registration_error = upload_registration_error(registration_mode, wallet_address)
+        if registration_error:
+            return registration_error
         if not isinstance(data["content"], str):
             return jsonify({"error": "'content' must be a string"}), 400
 
         content = data["content"].encode("utf-8")
         filename = data.get("filename", "text_upload.txt")
-        owner = data.get("owner", "system")
+        owner = (
+            "Pending wallet registration"
+            if registration_mode == "wallet"
+            else data.get("owner", "system")
+        )
         if not isinstance(filename, str) or not isinstance(owner, str):
             return jsonify({"error": "'filename' and 'owner' must be strings"}), 400
 
@@ -543,6 +813,13 @@ def create_app(
         old_manifest = metadata.get_manifest(source_cid.cid_string)
         if existing and existing.get("space_id"):
             return jsonify({"error": "This content belongs to a shared space and cannot be replaced"}), 409
+        ownership_error = assert_upload_cid_owner(
+            source_cid.cid_string,
+            registration_mode,
+            wallet_address,
+        )
+        if ownership_error:
+            return ownership_error
         if (
             old_manifest
             and old_manifest.get("storage_encrypted")
@@ -551,8 +828,23 @@ def create_app(
             and old_manifest["por"].get("scheme") == PairingPoR.SCHEME
         ):
             old_manifest["filename"] = filename
+            if registration_mode == "wallet":
+                old_manifest["wallet_registration"] = {
+                    "status": "pending",
+                    "wallet_address": wallet_address,
+                }
             metadata.store_manifest(old_manifest, owner=owner)
-            return jsonify({
+            ipfs_result, ipfs_error = pin_manifest_to_ipfs(old_manifest)
+            if ipfs_error:
+                return ipfs_error
+            blockchain_result, blockchain_error = complete_upload_registration(
+                old_manifest,
+                registration_mode,
+                wallet_address,
+            )
+            if blockchain_error:
+                return blockchain_error
+            response = {
                 "message": "Text uploaded successfully.",
                 "cid": old_manifest["cid"]["cid"],
                 "hash_digest": old_manifest["cid"]["hash_digest"],
@@ -560,7 +852,11 @@ def create_app(
                 "total_size": old_manifest["total_size"],
                 "chunk_count": old_manifest["chunk_count"],
                 "merkle_root": old_manifest["merkle_root"],
-            }), 201
+            }
+            add_upload_registration_result(response, blockchain_result, registration_mode)
+            if ipfs_result is not None:
+                response["ipfs"] = ipfs_result
+            return jsonify(response), 201
 
         quota_failure = quota_error(
             len(content),
@@ -583,10 +879,26 @@ def create_app(
         manifest["storage_encrypted"] = True
         manifest["cid_hash_is_client_content"] = True
         manifest["source_fingerprint"] = source_fingerprint
+        if registration_mode == "wallet":
+            manifest["wallet_registration"] = {
+                "status": "pending",
+                "wallet_address": wallet_address,
+            }
         metadata.store_manifest(manifest, owner=owner)
         retire_replaced_chunks(old_manifest, manifest["cid"]["cid"])
 
-        return jsonify({
+        ipfs_result, ipfs_error = pin_manifest_to_ipfs(manifest, stored_data)
+        if ipfs_error:
+            return ipfs_error
+        blockchain_result, blockchain_error = complete_upload_registration(
+            manifest,
+            registration_mode,
+            wallet_address,
+        )
+        if blockchain_error:
+            return blockchain_error
+
+        response = {
             "message": "Text uploaded successfully.",
             "cid": manifest["cid"]["cid"],
             "hash_digest": manifest["cid"]["hash_digest"],
@@ -594,7 +906,11 @@ def create_app(
             "total_size": manifest["total_size"],
             "chunk_count": manifest["chunk_count"],
             "merkle_root": manifest["merkle_root"],
-        }), 201
+        }
+        add_upload_registration_result(response, blockchain_result, registration_mode)
+        if ipfs_result is not None:
+            response["ipfs"] = ipfs_result
+        return jsonify(response), 201
 
     # ── List files ──────────────────────────────────────────────────
 
@@ -603,6 +919,7 @@ def create_app(
         """List all stored files."""
         owner = request.args.get("owner")
         files = metadata.list_files(owner=owner)
+        files = [file for file in files if not is_wallet_registration_pending(file["cid"])]
         return jsonify({"files": files, "count": len(files)})
 
     @app.route("/api/folders", methods=["GET"])
@@ -611,7 +928,11 @@ def create_app(
         query = request.args.get("q", "").strip().casefold()
         folders = []
         for folder in metadata.list_public_folders():
-            files = metadata.list_public_folder_files(folder["folder_id"])
+            files = [
+                file
+                for file in metadata.list_public_folder_files(folder["folder_id"])
+                if not is_wallet_registration_pending(file["cid"])
+            ]
             folder_matches = (
                 not query
                 or query in folder["name"].casefold()
@@ -758,9 +1079,23 @@ def create_app(
         if manifest is None:
             return jsonify({"error": "File not found"}), 404
 
+        ipfs_fallback = False
         file_data = network.retrieve_file(manifest)
         if file_data is None:
-            return jsonify({"error": "Could not retrieve file from network"}), 500
+            ipfs_client = app.extensions["dcas"]["ipfs_client"]
+            ipfs_reference = manifest.get("ipfs")
+            if (
+                ipfs_client is None
+                or not isinstance(ipfs_reference, dict)
+                or not isinstance(ipfs_reference.get("cid"), str)
+            ):
+                return jsonify({"error": "Could not retrieve file from network"}), 500
+            try:
+                file_data = ipfs_client.retrieve_bytes(ipfs_reference["cid"])
+                ipfs_fallback = True
+            except IPFSStorageError as error:
+                app.logger.exception("IPFS fallback retrieval failed.")
+                return jsonify({"error": str(error)}), 502
         if manifest.get("storage_encrypted"):
             try:
                 file_data = storage_encryptor.decrypt(file_data)
@@ -768,8 +1103,19 @@ def create_app(
                 return jsonify({
                     "error": "Stored file could not be decrypted; check the storage key and data integrity."
                 }), 500
+        if ipfs_fallback:
+            expected_cid = manifest.get("cid", {}).get("cid")
+            if network.cid_generator.generate(file_data).cid_string != expected_cid:
+                return jsonify({
+                    "error": "Retrieved IPFS content does not match the DCAS manifest."
+                }), 502
 
-        metadata.log_event("RETRIEVE", cid, manifest["filename"], "File downloaded")
+        metadata.log_event(
+            "RETRIEVE",
+            cid,
+            manifest["filename"],
+            "File downloaded from IPFS fallback" if ipfs_fallback else "File downloaded",
+        )
 
         return download_response(file_data, manifest["filename"])
 
@@ -1027,7 +1373,211 @@ def create_app(
         query = request.args.get("q", "")
         if not query:
             return jsonify({"error": "Missing 'q' query parameter"}), 400
-        results = metadata.search_files(query)
+        results = [
+            file
+            for file in metadata.search_files(query)
+            if not is_wallet_registration_pending(file["cid"])
+        ]
         return jsonify({"results": results, "count": len(results)})
+
+    # ── Optional Kubo/IPFS integration ──────────────────────────────
+
+    @app.route("/api/ipfs/status", methods=["GET"])
+    def ipfs_status():
+        client = app.extensions["dcas"]["ipfs_client"]
+        if client is None:
+            return jsonify({"enabled": False})
+        try:
+            return jsonify(client.status())
+        except IPFSStorageError as error:
+            app.logger.exception("Could not read Kubo status.")
+            return jsonify({"enabled": True, "error": str(error)}), 502
+
+    @app.route("/api/verify/<cid>/ipfs", methods=["POST"])
+    def verify_file_on_ipfs(cid):
+        denied = private_file_response(cid)
+        if denied:
+            return denied
+        manifest = metadata.get_manifest(cid)
+        if manifest is None:
+            return jsonify({"error": "File not found"}), 404
+        ipfs_reference = manifest.get("ipfs")
+        client = app.extensions["dcas"]["ipfs_client"]
+        if client is None or not isinstance(ipfs_reference, dict):
+            return jsonify({"error": "No IPFS copy is recorded for this DCAS manifest."}), 404
+        ipfs_cid = ipfs_reference.get("cid")
+        if not isinstance(ipfs_cid, str) or not ipfs_cid:
+            return jsonify({"error": "The manifest contains an invalid IPFS CID."}), 500
+        try:
+            stored_data = client.retrieve_bytes(ipfs_cid)
+        except IPFSStorageError as error:
+            app.logger.exception("IPFS verification retrieval failed.")
+            return jsonify({"error": str(error), "ipfs_cid": ipfs_cid}), 502
+        if manifest.get("storage_encrypted"):
+            try:
+                file_data = storage_encryptor.decrypt(stored_data)
+            except StorageEncryptionError:
+                return jsonify({"error": "The IPFS envelope could not be decrypted."}), 500
+        else:
+            file_data = stored_data
+        matches = (
+            network.cid_generator.generate(file_data).cid_string
+            == manifest["cid"]["cid"]
+        )
+        result = {
+            "status": "verified" if matches else "mismatch",
+            "matches": matches,
+            "dcas_cid": manifest["cid"]["cid"],
+            "ipfs_cid": ipfs_cid,
+        }
+        metadata.log_event(
+            "VERIFY_IPFS",
+            cid,
+            manifest.get("filename"),
+            "IPFS content matches the DCAS manifest" if matches else "IPFS content does not match the DCAS manifest",
+            status="success" if matches else "failure",
+        )
+        return jsonify(result)
+
+    @app.route("/api/ipfs/pin/<cid>", methods=["POST"])
+    def pin_file_to_ipfs(cid):
+        if not is_admin_authorized():
+            return authorization_error()
+        denied = private_file_response(cid)
+        if denied:
+            return denied
+        manifest = metadata.get_manifest(cid)
+        if manifest is None:
+            return jsonify({"error": "File not found"}), 404
+        if app.extensions["dcas"]["ipfs_client"] is None:
+            return jsonify({"error": "Kubo is not configured."}), 503
+        result, error = pin_manifest_to_ipfs(manifest)
+        if error:
+            return error
+        return jsonify({"dcas_cid": cid, "ipfs": result})
+
+    # ── Optional blockchain registry ────────────────────────────────
+
+    @app.route("/api/blockchain/status", methods=["GET"])
+    def blockchain_status():
+        registry = app.extensions["dcas"]["blockchain_registry"]
+        return jsonify(registry.status() if registry is not None else {"enabled": False})
+
+    @app.route("/api/verify/<cid>/blockchain", methods=["POST"])
+    def verify_file_on_blockchain(cid):
+        denied = private_file_response(cid)
+        if denied:
+            return denied
+        manifest = metadata.get_manifest(cid)
+        if manifest is None:
+            return jsonify({"error": "File not found"}), 404
+        registry = app.extensions["dcas"]["blockchain_registry"]
+        if registry is None:
+            return jsonify({"error": "The blockchain registry is not configured."}), 503
+        try:
+            result = registry.verify_manifest(manifest)
+        except BlockchainRegistryError as error:
+            app.logger.exception("Blockchain verification failed.")
+            return jsonify({"error": str(error)}), 503
+        metadata.log_event(
+            "VERIFY_BLOCKCHAIN",
+            cid,
+            manifest.get("filename"),
+            f"On-chain status: {result['status']}",
+            status="success" if result["matches"] else "failure",
+        )
+        return jsonify(result)
+
+    @app.route("/api/blockchain/register/<cid>", methods=["POST"])
+    def register_file_on_blockchain(cid):
+        if not is_admin_authorized():
+            return authorization_error()
+        denied = private_file_response(cid)
+        if denied:
+            return denied
+        manifest = metadata.get_manifest(cid)
+        if manifest is None:
+            return jsonify({"error": "File not found"}), 404
+        registry = app.extensions["dcas"]["blockchain_registry"]
+        if registry is None:
+            return jsonify({"error": "The blockchain registry is not configured."}), 503
+        if not registry.signer_available:
+            return jsonify({"error": "The Admin blockchain signing key is not configured."}), 503
+        try:
+            result = registry.register_manifest(manifest)
+        except BlockchainRegistrationConflict as error:
+            return jsonify({"error": str(error)}), 409
+        except BlockchainTransactionValidationError as error:
+            return jsonify({"error": str(error)}), 400
+        except BlockchainRegistryError as error:
+            app.logger.exception("Admin blockchain registration failed.")
+            return jsonify({"error": str(error)}), 503
+        result["owner"] = result["registered_by"]
+        result["tx_hash"] = result.get("transaction_hash")
+        manifest["owner"] = result["registered_by"]
+        manifest["blockchain"] = result
+        if not metadata.update_manifest(manifest, owner=result.get("registered_by")):
+            return jsonify({"error": "Registration succeeded, but manifest metadata could not be saved."}), 500
+        metadata.log_event(
+            "BLOCKCHAIN_REGISTER",
+            cid,
+            manifest.get("filename"),
+            f"Public file registered by {result.get('registered_by', 'Admin')}",
+        )
+        return jsonify({"dcas_cid": cid, "blockchain": result})
+
+    @app.route("/api/blockchain/confirm", methods=["POST"])
+    def confirm_wallet_registration():
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            return jsonify({"error": "A JSON request body is required."}), 400
+        cid = data.get("dcas_cid")
+        tx_hash = data.get("tx_hash")
+        if not isinstance(cid, str) or not isinstance(tx_hash, str):
+            return jsonify({"error": "'dcas_cid' and 'tx_hash' are required strings."}), 400
+        denied = private_file_response(cid)
+        if denied:
+            return denied
+        manifest = metadata.get_manifest(cid)
+        if manifest is None:
+            return jsonify({"error": "File not found"}), 404
+        staged = manifest.get("wallet_registration")
+        if not isinstance(staged, dict) or staged.get("status") != "pending":
+            return jsonify({"error": "No pending wallet registration exists for this DCAS manifest."}), 409
+        registry = app.extensions["dcas"]["blockchain_registry"]
+        if registry is None:
+            return jsonify({"error": "The blockchain registry is not configured."}), 503
+        try:
+            result = registry.confirm_user_registration(manifest, tx_hash)
+        except BlockchainTransactionPending as error:
+            return jsonify({"status": "pending", "error": str(error)}), 202
+        except BlockchainTransactionValidationError as error:
+            return jsonify({"error": str(error)}), 400
+        except BlockchainRegistryError as error:
+            app.logger.exception("Wallet registration confirmation failed.")
+            return jsonify({"error": str(error)}), 503
+        expected_wallet = staged.get("wallet_address")
+        if (
+            not isinstance(expected_wallet, str)
+            or result["registered_by"].lower() != expected_wallet.lower()
+        ):
+            return jsonify({"error": "The transaction sender does not match the staged wallet."}), 400
+        result["owner"] = result["registered_by"]
+        result["tx_hash"] = tx_hash
+        manifest["owner"] = result["registered_by"]
+        manifest["blockchain"] = result
+        manifest["wallet_registration"] = {
+            "status": "confirmed",
+            "wallet_address": result["registered_by"],
+        }
+        if not metadata.update_manifest(manifest, owner=result["registered_by"]):
+            return jsonify({"error": "Registration was verified, but manifest metadata could not be saved."}), 500
+        metadata.log_event(
+            "BLOCKCHAIN_CONFIRM",
+            cid,
+            manifest.get("filename"),
+            f"Wallet registration confirmed for {result['registered_by']}",
+        )
+        return jsonify({"dcas_cid": cid, "blockchain": result})
 
     return app

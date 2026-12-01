@@ -1,167 +1,77 @@
-# DCAS Architecture and Workflow
+# DCAS Architecture
 
-## What this project is
+DCAS (Decentralized Content-Addressed Storage) combines a distributed storage-node network with a web dashboard, optional Kubo/IPFS pinning, and an optional EVM registry. Public files remain browseable and verifiable without a wallet. A visitor can connect an injected EVM wallet to register a public file under their own address.
 
-DCAS is a Python content-addressed file-storage application with a web dashboard,
-REST API, local storage-node simulation, metadata database, and integrity audit
-tools. Files are identified by their SHA-256 content hash and stored as
-encrypted, erasure-coded shards.
+## System overview
 
-Despite the workspace's `Project-blockchain` directory name, the inspected
-application does not implement a blockchain: there is no chain, consensus
-protocol, smart-contract runtime, or blockchain client library in its
-application dependencies. Its "network" is primarily a set of storage-node
-directories managed by the application.
-
-## Architecture at a glance
-
-```text
- Browser
-   |  dashboard (HTML/CSS/JavaScript) and JSON/HTTP API
-   v
- Flask application (dcas/api/server.py)
-   |-- Upload, download, file/folder, status, and verification routes
-   |-- Access controls, request limits, quotas, and audit events
-   |
-   +--> StorageNetwork (dcas/storage/network.py)
-   |      |-- StorageNode objects and node directories
-   |      |-- AES-GCM encrypted content
-   |      |-- 2-of-3 XOR erasure-coded shards
-   |      |-- Per-shard hashes, Merkle proofs, and PoR tags
-   |      +-- Optional authenticated node HTTP service for reads/challenges
-   |
-   +--> IntegrityVerifier (dcas/verifier/verifier.py)
-   |      +-- Full-file, chunk, Merkle, retrievability, and PoR checks
-   |
-   +--> MetadataStoreProtocol
-          |-- SQLite by default (built-in sqlite3)
-          +-- MongoDB when DCAS_MONGODB_URI is configured
-             Manifests, file/folder metadata, and audit log
-
- Optional desktop client
-   Desktop window/browser -> loopback proxy -> Flask API
-                            (adds the app invite header)
+```mermaid
+flowchart LR
+    Browser["Browser dashboard<br/>EIP-6963 wallet"] -->|HTTP API| API["Flask API"]
+    API --> Enc["AES-256-GCM envelope"]
+    Enc --> PoR["Pairing PoR / XOR 2-of-3"]
+    PoR --> Nodes["Storage nodes"]
+    API --> Metadata["SQLite or MongoDB<br/>manifest and audit index"]
+    API -->|optional loopback Kubo RPC| Kubo["Kubo daemon"]
+    Kubo --> IPFS["IPFS content network"]
+    Browser -->|user-signed registerFile| EVM["EVM registry contract"]
+    API -->|verify receipt, event and record| EVM
 ```
 
-### Main components
+The server coordinates uploads, manifests, access control, and retrieval. The storage nodes distribute coded shards; Kubo is an optional additional store for encrypted envelopes; the EVM contract is an optional public registry. These are complementary parts, not a claim that every service or piece of metadata is decentralized.
 
-| Component | Responsibility |
-|---|---|
-| `dcas/api/server.py` | Flask dashboard/API, app initialization, request handling, access controls, and audit logging. |
-| `dcas/core/` | File chunking, SHA-256 hashing, content identifiers (CIDs), and Merkle trees/proofs. |
-| `dcas/storage/network.py` | Places and retrieves shards, coordinates local nodes, and builds file manifests. |
-| `dcas/storage/node.py` | Stores shard bytes and associated proof/tag data in a node's directory. |
-| `dcas/storage/encryption.py` | AES-256-GCM storage envelope and keyed content fingerprinting. |
-| `dcas/storage/erasure.py` | Educational 2-data-shard + 1-XOR-parity (2-of-3) encoding and reconstruction. |
-| `dcas/storage/por.py` | Pairing-based proof-of-retrievability tag generation and proof operations. |
-| `dcas/verifier/verifier.py` | Runs integrity, membership, retrievability, PoR, and network audit checks. |
-| `dcas/database/` | SQLite and MongoDB implementations behind a shared metadata-store protocol. |
-| `dcas/storage/node_server.py` | Optional authenticated HTTP sidecar for node chunk reads and challenge responses. |
-| `dcas/desktop_client.py` | Optional client setup/window and loopback proxy for attaching the invite header. |
+## Components and technologies
 
-The regular API's PoR mode requires at least three nodes. It stores one distinct
-shard on each of three nodes; the configured replication option is a legacy
-setting and does not increase this PoR placement count. The current network
-implementation uses local node directories for storage. Configuring node
-service URLs does not make uploads or shard placement remote; the sidecar is
-used for selected read and challenge requests.
+| Component | Technologies | Responsibility |
+| --- | --- | --- |
+| Dashboard | HTML, CSS, vanilla JavaScript, Flask templates | Browse, search, download, verify, upload, connect injected wallets |
+| Wallet connection | EIP-6963 provider discovery, EIP-1193 requests | Discover browser wallets, request account/network access, send user-approved transactions |
+| API and server | Python, Flask, Waitress | Public REST API, upload orchestration, access and Admin authorization |
+| Content identity | SHA-256, content-addressed IDs, Merkle trees | Identify content and verify file/chunk integrity |
+| Storage | Python storage nodes, XOR 2-of-3 pairing PoR, AES-256-GCM | Encrypt and distribute coded storage data, then retrieve and authenticate it |
+| Metadata | SQLite by default; optional MongoDB | Store file manifests, owner labels, IPFS/registry pointers, and audit events |
+| Optional IPFS | Kubo HTTP RPC, `requests` | Pin and retrieve encrypted storage envelopes |
+| Optional blockchain | Solidity 0.8.24, Web3.py, `web3.js`-compatible wallet RPC | Record file owner, content hash, Merkle root, timestamp, and optional IPFS metadata CID |
+| Desktop launch | PyWebView and a loopback proxy | Provide a desktop shell around the local web application |
 
-## Workflows
+## Public file upload
 
-### Upload
+1. The browser sends the file and its registration mode to the Flask API.
+2. The API derives the DCAS content ID from the original content, encrypts the stored envelope with AES-256-GCM, and creates a PoR manifest.
+3. The storage network stores the coded ciphertext shards. If `DCAS_IPFS_API_URL` is configured, the API also pins the encrypted envelope to the local Kubo node and records the resulting raw IPFS CID in the manifest.
+4. With a connected wallet, the API stages the manifest and returns the DCAS CID, optional IPFS CID, contract address, ABI fragment, encoded call data, and chain ID. It does not sign or broadcast a transaction on the visitor's behalf.
+5. The browser asks the wallet to call `registerFile`. After a successful receipt, the browser submits the transaction hash to the API. The API validates the receipt, matching event, transaction sender, and current on-chain record before updating the local manifest and owner column.
+6. With an unlocked Admin session, the server can instead submit the registration using its configured signing key. This optional Admin-relayed path does not replace user-signed registration.
 
-1. A browser or client submits a file to `POST /api/upload` (or text to
-   `POST /api/upload/text`). The API applies configured access checks, request
-   size limits, quotas, and rate limits.
-2. DCAS hashes the original file and generates its content identifier (CID).
-   The manifest retains this original-content identity.
-3. The storage encryptor wraps the file with AES-256-GCM. This is storage-layer
-   encryption: the API receives plaintext and has access to the encryption key.
-4. The encrypted bytes are encoded into two data shards and one XOR parity
-   shard. Each shard is assigned to a distinct node.
-5. DCAS calculates shard hashes and Merkle proofs, and creates pairing-based
-   PoR tags bound to the file, node, shard, and sector.
-6. Shards and their proof/tag data are saved by the storage nodes. A manifest
-   containing the CID, placements, sizes, Merkle root, erasure-code parameters,
-   and PoR information is saved in SQLite or MongoDB. An audit event records
-   the upload.
+Files staged for a wallet are not listed in the Public Library until their registration is confirmed. Shared/private data is not published to IPFS or registered on-chain by these upload flows.
 
-### Download / recovery
+## What the blockchain provides
 
-1. The API looks up the file manifest by CID.
-2. The storage network fetches candidate shards and checks each against its
-   committed chunk hash.
-3. Any two valid shards reconstruct the encrypted content; one unavailable or
-   hash-detectably corrupted shard can therefore be tolerated.
-4. The API authenticates and decrypts the AES-GCM envelope, records the
-   retrieval event, and returns the original file.
+The registry stores a hash derived from the DCAS manifest CID, the file's content hash and Merkle root, the registering wallet address, a timestamp, and an optional IPFS CID. This gives users a public reference they can compare with DCAS data to check whether the registered integrity details still match, and lets them verify which wallet registered the record without relying only on the server's database.
 
-### Verification
+The registry does not store the file, keep it available, encrypt it, or identify the real-world person behind a wallet address. A registration proves that an address recorded the entry on the selected chain; it is not legal proof of ownership. Local development chains such as Anvil are temporary and their records disappear when the chain is stopped.
 
-- **Full-file integrity:** retrieve and reconstruct the file, decrypt when
-  applicable, and compare its content hash with the CID.
-- **Chunk / Merkle verification:** validate shard hashes or a Merkle proof
-  against the manifest's committed root.
-- **PoR challenge:** sample sectors on a node and verify the aggregate
-  pairing-based proof without returning the sector data.
-- **Audit:** check availability and integrity across stored placements; results
-  and verification events are exposed through the API and audit log.
+## Reading and verification
 
-PoR audits are probabilistic checks, not guarantees that every corrupted sector
-will be detected in each audit. The PoR documentation describes the scheme as
-an educational prototype and cautions against production use for valuable or
-adversarial data.
+- Public listing, search, download, and file-integrity routes do not require a wallet.
+- DCAS verification checks manifest-derived content and distributed storage integrity.
+- Optional IPFS verification retrieves the encrypted envelope through Kubo, decrypts it on the server, and compares the content-addressed ID with the DCAS manifest.
+- Optional blockchain verification compares the manifest's DCAS CID hash, content hash, and Merkle root with the EVM registry record.
+- A download can fall back to the recorded IPFS copy if the storage-node network cannot retrieve the file.
 
-## Technologies and libraries
+For the API CID distinction, Kubo operations, and operator configuration, see [DECENTRALIZED_STORAGE.md](./DECENTRALIZED_STORAGE.md). For contract deployment and wallet/Admin registration, see [BLOCKCHAIN_REGISTRY.md](./BLOCKCHAIN_REGISTRY.md).
 
-### Runtime dependencies (`requirements.txt`)
+## Configuration and operations
 
-| Technology / library | Use |
-|---|---|
-| Python | Application and storage implementation. |
-| Flask 3.x | Web dashboard, REST endpoints, and request handling. |
-| Waitress 3.x | Production WSGI server; the launcher defaults to loopback binding. |
-| PyMongo 4.x | Optional MongoDB backend for metadata/audit storage. |
-| `cryptography` | AES-GCM storage encryption and RSA-based PDP-related operations. |
-| `py-ecc` | BLS12-381 / pairing operations for the educational PoR implementation. |
-| `py_arkworks_bls12381` (Python 3.11+) | Optional native acceleration for PoR tag generation. |
-| Rich | Terminal output in the demo program. |
+Run the API from the project directory with `python -m dcas.run_server`. The production default is Waitress on `127.0.0.1:5000`; public binding requires an explicit operator choice. `DCAS_MONGODB_URI` selects MongoDB metadata; otherwise the configured SQLite database is used.
 
-### Standard library and optional tooling
+Optional integrations:
 
-- Python standard library: `sqlite3` (default metadata backend), `hashlib`,
-  `json`, `http.server`, `urllib`, `concurrent.futures`, `threading`, and
-  filesystem/process utilities.
-- Frontend: server-rendered HTML with plain CSS and JavaScript; no frontend
-  framework or charting library was found in the dashboard assets.
-- Desktop client: Tkinter setup dialog and browser integration; `pywebview` is
-  used when installed, otherwise browser fallbacks are used. These are optional
-  and are not listed in `requirements.txt`.
-- Windows executable packaging: PyInstaller is invoked by the build script but
-  is not a runtime requirement listed in `requirements.txt`.
-- Tests use Python's `unittest` framework.
+- Set `DCAS_IPFS_API_URL=http://127.0.0.1:5001` to enable local Kubo pinning and retrieval.
+- Set `DCAS_BLOCKCHAIN_RPC_URL`, `DCAS_BLOCKCHAIN_CHAIN_ID`, and `DCAS_BLOCKCHAIN_CONTRACT_ADDRESS` to enable registry verification and user-signed registration.
+- Set `DCAS_BLOCKCHAIN_PRIVATE_KEY` only when enabling the optional server-signed Admin fallback. Keep it outside source control and restrict access to it.
 
-## Entry points and data locations
+Storage encryption and PoR keys must be backed up securely. Losing the storage encryption key makes stored ciphertext unavailable; losing PoR key material can prevent storage operations. Keep backups encrypted and separate from the server.
 
-- Start the API: `python -m dcas.run_server`
-- Start a node sidecar: `python -m dcas.storage.node_server`
-- Demo: `python -m dcas.demo`
-- Default API storage directory: `./dcas_api_network`
-- Default API metadata database: `dcas_api_metadata.db`
-- Set `DCAS_MONGODB_URI` to select MongoDB instead of SQLite.
+## Decentralization limits
 
-The desktop client stores its connection configuration under the user's
-`~/.dcas/client_config.json`. Storage and PoR keys are generated/configured
-separately; protect and back them up securely because stored data depends on
-them for decryption and future PoR operations.
-
-## Source references
-
-- API startup and server selection: `dcas/run_server.py`
-- Component wiring and HTTP routes: `dcas/api/server.py`
-- Shard placement/retrieval: `dcas/storage/network.py`
-- Local node storage: `dcas/storage/node.py`
-- Integrity checks: `dcas/verifier/verifier.py`
-- Dependencies: `requirements.txt`
-- PoR design and limitations: `dcas/STORAGE_PDP.md`
-- Storage encryption notes: `dcas/STORAGE_ENCRYPTION.md`
+The blockchain record and IPFS content addressing can be independently verified, and storage can be distributed across operators. The Flask server still coordinates requests and holds the decryption key; its metadata database is an index rather than a consensus system. A deployment is only as distributed and resilient as its independently operated storage peers, Kubo peers, network connectivity, and backups.

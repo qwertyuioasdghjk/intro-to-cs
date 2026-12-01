@@ -17,14 +17,36 @@ let adminAuthorized = false;
 let adminConfigured = false;
 let chaosEnabled = false;
 let networkStatus = null;
+let blockchainStatus = null;
+let blockchainStatusLoaded = false;
+let walletProvider = null;
+let walletAddress = "";
+let walletChainId = null;
+const injectedWallets = new Map();
+const walletProvidersWithListeners = new WeakSet();
 let dashboardLoaded = false;
 const MAX_UPLOAD_BYTES = Number(document.querySelector('meta[name="dcas-max-upload-bytes"]')?.content) || 25 * 1024 * 1024;
 const APP_TOKEN_REQUIRED = document.querySelector('meta[name="dcas-app-token-required"]')?.content === "true";
-const ACCESS_TOKEN_REQUIRED = document.querySelector('meta[name="dcas-access-token-required"]')?.content === "true";
+
+function isPublicWalletApi(path, options) {
+  const pathname = new URL(path, window.location.origin).pathname;
+  if (
+    pathname === "/api/network/status"
+    || pathname === "/api/blockchain/status"
+    || pathname === "/api/blockchain/confirm"
+  ) return true;
+  return (
+    options.publicWallet === true
+    && (pathname === "/api/upload" || pathname === "/api/upload/text")
+  );
+}
 
 async function api(path, options = {}) {
-  const headers = new Headers(options.headers || {});
-  if (APP_TOKEN_REQUIRED) {
+  const publicWalletRequest = isPublicWalletApi(path, options);
+  const requestOptions = { ...options };
+  delete requestOptions.publicWallet;
+  const headers = new Headers(requestOptions.headers || {});
+  if (APP_TOKEN_REQUIRED && !publicWalletRequest) {
     if (appAuthRejected) throw new Error("The app invite code was rejected. Reload the page to try again.");
     let token = window.sessionStorage.getItem(APP_SESSION_KEY);
     if (!token) {
@@ -34,7 +56,7 @@ async function api(path, options = {}) {
     }
     headers.set("X-App-Token", token);
   }
-  const response = await fetch(path, { ...options, headers });
+  const response = await fetch(path, { ...requestOptions, headers });
   const contentType = response.headers.get("content-type") || "";
   const payload = contentType.includes("application/json") ? await response.json() : null;
   if (!response.ok) {
@@ -86,26 +108,281 @@ function showToast(message, isError = false) {
   window.setTimeout(() => toast.remove(), 4200);
 }
 
-function promptForAccessToken(message) {
-  let token = window.sessionStorage.getItem("dcas.access-token");
-  if (!token) {
-    token = window.prompt(message)?.trim() || "";
-    if (token) window.sessionStorage.setItem("dcas.access-token", token);
-  }
-  if (!token) throw new Error("An authorization token is required for this action.");
-  return token;
-}
-
 function adminHeaders() {
   const token = window.sessionStorage.getItem(ADMIN_SESSION_KEY);
   if (!token || !adminAuthorized) throw new Error("Unlock Admin Mode to perform this action.");
   return { "X-Admin-Token": token };
 }
 
-function accessHeaders() {
-  if (!ACCESS_TOKEN_REQUIRED) return {};
-  return { "X-Access-Token": promptForAccessToken("Enter the DCAS access token.") };
+function walletAddressLabel(address) {
+  return address ? `${address.slice(0, 6)}...${address.slice(-4)}` : "";
 }
+
+function walletOnRegistryChain() {
+  if (!walletChainId || !blockchainStatus?.enabled || !blockchainStatus.chain_id) return false;
+  try {
+    return BigInt(walletChainId) === BigInt(blockchainStatus.chain_id);
+  } catch {
+    return false;
+  }
+}
+
+function uploadRegistrationMode() {
+  if (walletAddress && walletOnRegistryChain()) return "wallet";
+  if (adminAuthorized && (!blockchainStatus?.enabled || blockchainStatus.signer_available)) return "admin";
+  return null;
+}
+
+function renderWalletProviders() {
+  const providerList = $("#wallet-provider-list");
+  if (!providerList) return;
+  providerList.replaceChildren();
+  for (const [key, wallet] of injectedWallets) {
+    const option = node("button", "wallet-provider-option", `Connect ${wallet.info.name || "browser wallet"}`);
+    option.type = "button";
+    option.addEventListener("click", () => connectWallet(key));
+    providerList.append(option);
+  }
+  if (!providerList.childElementCount) {
+    providerList.append(node("div", "empty-state", "No injected wallets were detected. Install MetaMask, Rabby, Brave, or Coinbase Wallet, then retry."));
+  }
+}
+
+function renderWalletState() {
+  const connectButton = $("#wallet-connect-button");
+  if (!connectButton) return;
+  connectButton.textContent = walletAddress ? walletAddressLabel(walletAddress) : "Connect Wallet";
+  connectButton.title = walletAddress ? `Connected wallet ${walletAddress}. Click for wallet options.` : "Connect an injected EVM wallet";
+  const chainStatus = $("#wallet-chain-status");
+  const chainPill = $("#wallet-chain-pill");
+  const switchButton = $("#wallet-switch-chain");
+  const disconnectButton = $("#wallet-disconnect");
+  if (walletAddress) {
+    const chainText = blockchainStatus?.enabled
+      ? walletOnRegistryChain()
+        ? `Connected ${walletAddressLabel(walletAddress)} on chain ${blockchainStatus.chain_id}.`
+        : `Connected ${walletAddressLabel(walletAddress)} on chain ${walletChainId ?? "unknown"}. Switch to chain ${blockchainStatus.chain_id} to register.`
+      : `Connected ${walletAddressLabel(walletAddress)}. The server blockchain registry is unavailable.`;
+    chainStatus.textContent = chainText;
+    chainPill.classList.remove("hidden");
+    chainPill.textContent = blockchainStatus?.enabled
+      ? walletOnRegistryChain()
+        ? `Chain ${blockchainStatus.chain_id}`
+        : `Wrong chain · ${walletChainId ?? "unknown"}`
+      : "Registry unavailable";
+    chainPill.classList.toggle("warning", Boolean(blockchainStatus?.enabled && !walletOnRegistryChain()));
+    disconnectButton.classList.remove("hidden");
+  } else {
+    chainStatus.textContent = blockchainStatus?.enabled
+      ? `Connect an injected wallet to sign registrations on chain ${blockchainStatus.chain_id}.`
+      : "Connect an injected wallet. The server has not configured a blockchain registry yet.";
+    chainPill.classList.add("hidden");
+    chainPill.textContent = "";
+    chainPill.classList.remove("warning");
+    disconnectButton.classList.add("hidden");
+  }
+  switchButton.classList.toggle(
+    "hidden",
+    !walletAddress || !blockchainStatus?.enabled || walletOnRegistryChain()
+  );
+  renderWalletProviders();
+  renderUploadAccess();
+}
+
+function renderUploadAccess() {
+  const prompt = $("#upload-access-prompt");
+  const uploadButton = $("#upload-submit");
+  const textButton = $("#text-form button[type='submit']");
+  if (!prompt || !uploadButton || !textButton) return;
+  const mode = uploadRegistrationMode();
+  if (mode === "wallet") {
+    prompt.textContent = `Connected ${walletAddressLabel(walletAddress)}. Public uploads will be registered by your wallet on chain ${blockchainStatus.chain_id}.`;
+    prompt.className = "wallet-upload-prompt ready";
+  } else if (mode === "admin") {
+    prompt.textContent = blockchainStatus?.enabled
+      ? "Admin is unlocked. Public uploads will use the server's Admin-signed registry fallback."
+      : "Admin is unlocked. Uploads can be stored, but no blockchain registry is configured.";
+    prompt.className = "wallet-upload-prompt ready";
+  } else if (!blockchainStatusLoaded) {
+    prompt.textContent = "Checking blockchain registry status…";
+    prompt.className = "wallet-upload-prompt";
+  } else if (walletAddress && blockchainStatus?.enabled && !walletOnRegistryChain()) {
+    prompt.textContent = `Switch your connected wallet to chain ${blockchainStatus.chain_id}, or unlock Admin Mode, to register public files.`;
+    prompt.className = "wallet-upload-prompt warning";
+  } else if (blockchainStatus?.enabled) {
+    prompt.textContent = "Connect a browser wallet to register public files, or unlock Admin Mode for the optional server-signed fallback.";
+    prompt.className = "wallet-upload-prompt";
+  } else {
+    prompt.textContent = "Public registration is unavailable because the server has no blockchain registry configured. Browsing, searching, downloading, and verification remain open.";
+    prompt.className = "wallet-upload-prompt warning";
+  }
+  uploadButton.disabled = !mode;
+  textButton.disabled = !mode;
+}
+
+function announceInjectedWallet(detail) {
+  if (!detail?.provider || !detail?.info) return;
+  const key = detail.info.uuid || detail.info.rdns || detail.info.name || `wallet-${injectedWallets.size}`;
+  for (const [existingKey, existingWallet] of injectedWallets) {
+    if (existingWallet.provider !== detail.provider || existingKey === key) continue;
+    if (String(existingKey).startsWith("legacy-")) injectedWallets.delete(existingKey);
+    else return;
+  }
+  injectedWallets.set(key, { info: detail.info, provider: detail.provider });
+  renderWalletProviders();
+}
+
+function registerLegacyInjectedWallets() {
+  const ethereum = window.ethereum;
+  if (!ethereum) return;
+  const providers = Array.isArray(ethereum.providers) ? ethereum.providers : [ethereum];
+  for (const [index, provider] of providers.entries()) {
+    const name = provider.isRabby
+      ? "Rabby"
+      : provider.isBraveWallet
+        ? "Brave Wallet"
+        : provider.isCoinbaseWallet
+          ? "Coinbase Wallet"
+          : provider.isMetaMask
+            ? "MetaMask"
+            : `Injected Wallet ${index + 1}`;
+    announceInjectedWallet({
+      info: { uuid: `legacy-${index}-${name}`, name, rdns: name.toLowerCase().replaceAll(" ", ".") },
+      provider
+    });
+  }
+}
+
+async function connectWallet(key) {
+  const wallet = injectedWallets.get(key);
+  if (!wallet) return;
+  try {
+    const accounts = await wallet.provider.request({ method: "eth_requestAccounts" });
+    if (!Array.isArray(accounts) || !accounts[0]) throw new Error("The wallet did not return an account.");
+    walletProvider = wallet.provider;
+    walletAddress = accounts[0];
+    walletChainId = await walletProvider.request({ method: "eth_chainId" });
+    const connectedProvider = walletProvider;
+    if (!walletProvidersWithListeners.has(connectedProvider)) {
+      connectedProvider.on?.("accountsChanged", (nextAccounts) => {
+        if (walletProvider !== connectedProvider) return;
+        walletAddress = Array.isArray(nextAccounts) ? nextAccounts[0] || "" : "";
+        if (!walletAddress) walletProvider = null;
+        renderWalletState();
+      });
+      connectedProvider.on?.("chainChanged", (nextChainId) => {
+        if (walletProvider !== connectedProvider) return;
+        walletChainId = nextChainId;
+        renderWalletState();
+      });
+      walletProvidersWithListeners.add(connectedProvider);
+    }
+    renderWalletState();
+    $("#wallet-dialog").close();
+    showToast(`Connected ${walletAddressLabel(walletAddress)}.`);
+  } catch (error) {
+    $("#wallet-chain-status").textContent = `Could not connect wallet: ${error.message}`;
+    showToast(`Could not connect wallet: ${error.message}`, true);
+  }
+}
+
+async function switchWalletNetwork() {
+  if (!walletProvider || !blockchainStatus?.enabled) return;
+  const targetChainId = BigInt(blockchainStatus.chain_id);
+  try {
+    await walletProvider.request({
+      method: "wallet_switchEthereumChain",
+      params: [{ chainId: `0x${targetChainId.toString(16)}` }]
+    });
+    walletChainId = `0x${targetChainId.toString(16)}`;
+    renderWalletState();
+  } catch (error) {
+    const message = error.code === 4902
+      ? `Chain ${blockchainStatus.chain_id} is not configured in this wallet. Add the network using its trusted RPC details, then retry.`
+      : `Could not switch wallet network: ${error.message}`;
+    $("#wallet-chain-status").textContent = message;
+    showToast(message, true);
+  }
+}
+
+async function waitForWalletTransaction(txHash) {
+  const deadline = Date.now() + 180000;
+  while (Date.now() < deadline) {
+    const receipt = await walletProvider.request({
+      method: "eth_getTransactionReceipt",
+      params: [txHash]
+    });
+    if (receipt) {
+      if (BigInt(receipt.status) !== 1n) throw new Error("The wallet registration transaction reverted.");
+      return receipt;
+    }
+    await new Promise((resolve) => window.setTimeout(resolve, 1500));
+  }
+  throw new Error("The wallet transaction is still pending. You can retry confirmation later.");
+}
+
+async function syncWalletRegistration(cid, txHash) {
+  const deadline = Date.now() + 60000;
+  while (Date.now() < deadline) {
+    const confirmed = await api("/api/blockchain/confirm", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      publicWallet: true,
+      body: JSON.stringify({ dcas_cid: cid, tx_hash: txHash })
+    });
+    if (confirmed.status !== "pending") return confirmed;
+    await new Promise((resolve) => window.setTimeout(resolve, 1500));
+  }
+  throw new Error("The transaction is mined, but the server RPC has not indexed it yet. Retry the upload to sync it.");
+}
+
+async function submitUploadForRegistration(path, payload) {
+  const mode = uploadRegistrationMode();
+  if (!mode) throw new Error("Connect a wallet on the configured network or unlock Admin Mode before uploading.");
+  if (mode === "wallet" && !walletOnRegistryChain()) {
+    await switchWalletNetwork();
+    if (!walletOnRegistryChain()) throw new Error("Switch to the configured registry network before uploading.");
+  }
+  if (payload instanceof FormData) {
+    payload.append("registration_mode", mode);
+    if (mode === "wallet") payload.append("wallet_address", walletAddress);
+  } else {
+    payload.registration_mode = mode;
+    if (mode === "wallet") payload.wallet_address = walletAddress;
+  }
+  const headers = mode === "admin"
+    ? adminHeaders()
+    : payload instanceof FormData
+      ? {}
+      : { "Content-Type": "application/json" };
+  const staged = await api(path, {
+    method: "POST",
+    headers,
+    publicWallet: mode === "wallet",
+    body: payload instanceof FormData ? payload : JSON.stringify(payload)
+  });
+  if (mode !== "wallet") return staged;
+
+  const transaction = staged.wallet_registration;
+  if (!transaction?.contract_address || !transaction?.data) {
+    throw new Error("The server did not return the wallet registration transaction details.");
+  }
+  const txHash = await walletProvider.request({
+    method: "eth_sendTransaction",
+    params: [{
+      from: walletAddress,
+      to: transaction.contract_address,
+      data: transaction.data
+    }]
+  });
+  await waitForWalletTransaction(txHash);
+  const confirmed = await syncWalletRegistration(staged.cid, txHash);
+  return { ...staged, ...confirmed };
+}
+
+window.addEventListener("eip6963:announceProvider", (event) => announceInjectedWallet(event.detail));
+window.dispatchEvent(new Event("eip6963:requestProvider"));
+registerLegacyInjectedWallets();
 
 function renderAdminState() {
   const toggle = $("#admin-mode-toggle");
@@ -124,6 +401,7 @@ function renderAdminState() {
   $("#public-folder-create-form").classList.toggle("hidden", !adminAuthorized);
   $("#public-folder-add-form").classList.toggle("hidden", !adminAuthorized);
   renderCorruptChunkActions();
+  renderUploadAccess();
 }
 
 async function validateAdminToken(token, showError = false) {
@@ -574,6 +852,17 @@ async function loadDashboard() {
   }
 }
 
+async function loadBlockchainStatus() {
+  try {
+    blockchainStatus = await api("/api/blockchain/status");
+  } catch (error) {
+    blockchainStatus = { enabled: false, error: error.message };
+  } finally {
+    blockchainStatusLoaded = true;
+    renderWalletState();
+  }
+}
+
 function updateSelectedFile(file) {
   selectedFile = file;
   $("#file-prompt").textContent = file.name;
@@ -620,14 +909,23 @@ async function verifySelectedFile(kind, button) {
     full: `/api/verify/${cid}`,
     chunks: `/api/verify/${cid}/chunks`,
     audit: `/api/verify/${cid}/audit`,
-    merkle: `/api/verify/${cid}/merkle/0`
+    merkle: `/api/verify/${cid}/merkle/0`,
+    blockchain: `/api/verify/${cid}/blockchain`,
+    ipfs: `/api/verify/${cid}/ipfs`
   };
-  const labels = { full: "Integrity check", chunks: "Chunk verification", audit: "Network audit", merkle: "Merkle proof" };
+  const labels = {
+    full: "Integrity check",
+    chunks: "Chunk verification",
+    audit: "Network audit",
+    merkle: "Merkle proof",
+    blockchain: "Blockchain registry verification",
+    ipfs: "IPFS verification"
+  };
   setLoading(button, true, "Verifying…");
   $("#verify-output").replaceChildren();
   try {
     const result = await api(routes[kind], { method: "POST" });
-    const passed = result.status === "PASSED";
+    const passed = result.status === "PASSED" || result.status === "verified" || result.matches === true;
     const display = node("div", `verify-result${passed ? "" : " fail"}`);
     display.append(
       node("span", "result-mark", passed ? "✓" : "!"),
@@ -637,7 +935,7 @@ async function verifySelectedFile(kind, button) {
     message.append(
       node("strong", "", `${labels[kind]} ${passed ? "passed" : "failed"}`),
       document.createElement("br"),
-      document.createTextNode(result.message || "Verification completed.")
+      document.createTextNode(result.message || result.status || "Verification completed.")
     );
     if (result.elapsed_ms !== undefined) {
       message.append(document.createElement("br"), document.createTextNode(`Completed in ${Number(result.elapsed_ms).toFixed(1)} ms`));
@@ -742,8 +1040,8 @@ $("#upload-form").addEventListener("submit", async (event) => {
     formData.append("file", file, file.name);
     formData.append("owner", $("#owner-input").value.trim() || "system");
     formData.append("tags", JSON.stringify($("#tags-input").value.split(",").map((tag) => tag.trim()).filter(Boolean)));
-    const result = await api("/api/upload", { method: "POST", headers: accessHeaders(), body: formData });
-    showToast(`${result.filename} stored successfully. CID: ${result.cid}`);
+    const result = await submitUploadForRegistration("/api/upload", formData);
+    showToast(`${result.filename} stored successfully. CID: ${result.cid}${result.blockchain?.registered_by ? ` Owner: ${walletAddressLabel(result.blockchain.registered_by)}` : ""}`);
     event.target.reset();
     $("#owner-input").value = "system";
     $("#file-prompt").replaceChildren(
@@ -757,6 +1055,7 @@ $("#upload-form").addEventListener("submit", async (event) => {
     showToast(`Upload failed: ${error.message}`, true);
   } finally {
     setLoading(button, false, "＋ Add file to network");
+    renderUploadAccess();
   }
 });
 
@@ -770,14 +1069,10 @@ $("#text-form").addEventListener("submit", async (event) => {
   const button = event.submitter;
   setLoading(button, true, "Saving…");
   try {
-    const result = await api("/api/upload/text", {
-      method: "POST",
-      headers: { "Content-Type": "application/json", ...accessHeaders() },
-      body: JSON.stringify({
-        content,
-        filename: $("#text-filename").value.trim() || "note.txt",
-        owner: $("#owner-input").value.trim() || "system"
-      })
+    const result = await submitUploadForRegistration("/api/upload/text", {
+      content,
+      filename: $("#text-filename").value.trim() || "note.txt",
+      owner: $("#owner-input").value.trim() || "system"
     });
     showToast(`${result.filename} stored successfully. CID: ${result.cid}`);
     $("#text-content").value = "";
@@ -786,6 +1081,7 @@ $("#text-form").addEventListener("submit", async (event) => {
     showToast(`Could not save note: ${error.message}`, true);
   } finally {
     setLoading(button, false, "Save note ↗");
+    renderUploadAccess();
   }
 });
 
@@ -848,6 +1144,25 @@ $("#hash-check-form").addEventListener("submit", async (event) => {
   }
 });
 $("#refresh-button").addEventListener("click", () => loadDashboard());
+$("#wallet-connect-button").addEventListener("click", async () => {
+  if (!injectedWallets.size) {
+    window.dispatchEvent(new Event("eip6963:requestProvider"));
+    registerLegacyInjectedWallets();
+    await new Promise((resolve) => window.setTimeout(resolve, 300));
+  }
+  renderWalletProviders();
+  $("#wallet-dialog").showModal();
+});
+$(".wallet-dialog-close").addEventListener("click", () => $("#wallet-dialog").close());
+$("#wallet-switch-chain").addEventListener("click", switchWalletNetwork);
+$("#wallet-disconnect").addEventListener("click", () => {
+  walletProvider = null;
+  walletAddress = "";
+  walletChainId = null;
+  renderWalletState();
+  $("#wallet-dialog").close();
+  showToast("Wallet disconnected from this DCAS page.");
+});
 const adminDialog = $("#admin-dialog");
 $("#admin-mode-toggle").addEventListener("click", () => {
   $("#admin-token-input").value = "";
@@ -897,6 +1212,7 @@ document.querySelectorAll(".nav-link").forEach((link) => {
 });
 
 initializeAdminMode().finally(() => {
+  loadBlockchainStatus();
   loadDashboard();
   window.setInterval(loadDashboard, 30000);
 });

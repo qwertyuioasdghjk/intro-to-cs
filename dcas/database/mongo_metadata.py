@@ -83,6 +83,20 @@ class MongoMetadataStore:
         document = self.files.find_one({"cid": cid}, {"manifest_json": 1})
         return document["manifest_json"] if document else None
 
+    def update_manifest(self, manifest: dict, owner: str | None = None) -> bool:
+        """Update a manifest and, when supplied, its public owner."""
+        updates = {
+            "manifest_json": manifest,
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        }
+        if owner is not None:
+            updates["owner"] = owner
+        result = self.files.update_one(
+            {"cid": manifest["cid"]["cid"]},
+            {"$set": updates},
+        )
+        return result.matched_count > 0
+
     def update_shared_manifest(self, cid: str, manifest: dict) -> bool:
         """Update a shared manifest without changing its public CID."""
         cid_info = manifest["cid"]

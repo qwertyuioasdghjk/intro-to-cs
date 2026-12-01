@@ -44,6 +44,8 @@
         <div class="breadcrumbs"><span>Workspace</span><span class="crumb-slash">/</span><strong id="current-section">Overview</strong></div>
         <div class="topbar-actions">
           <button class="admin-mode-toggle" id="admin-mode-toggle" type="button" aria-pressed="false">Admin: Locked</button>
+          <button class="wallet-connect-button" id="wallet-connect-button" type="button">Connect Wallet</button>
+          <span class="wallet-chain-pill hidden" id="wallet-chain-pill" aria-live="polite"></span>
           <span class="live-pill"><span class="status-dot"></span> Live network</span>
           <button class="icon-button" id="refresh-button" type="button" aria-label="Refresh dashboard" title="Refresh dashboard">↻</button>
           <span class="avatar" aria-label="DCAS workspace">D</span>
@@ -98,6 +100,7 @@
               </div>
               <span class="heading-mark">01</span>
             </div>
+            <p class="wallet-upload-prompt" id="upload-access-prompt" role="status" aria-live="polite">Checking public registration options…</p>
             <form id="upload-form">
               <label class="dropzone" id="dropzone" for="file-input">
                 <input id="file-input" name="file" type="file" required>
@@ -234,6 +237,8 @@
       <a class="button button-secondary" id="download-link" href="#" download>↓ Download</a>
       <button class="button button-secondary" data-verify="chunks" type="button">Verify chunks</button>
       <button class="button button-primary" data-verify="full" type="button">Verify integrity <span>↗</span></button>
+      <button class="button button-secondary" data-verify="blockchain" type="button">Verify registry</button>
+      <button class="button button-secondary" data-verify="ipfs" type="button">Verify IPFS</button>
     </div>
     <div class="verify-output" id="verify-output" role="status" aria-live="polite"></div>
   </dialog>
@@ -255,6 +260,21 @@
     <div id="admin-active-actions" class="dialog-actions hidden">
       <button class="button button-danger" id="admin-lock-button" type="button">Lock Admin Mode</button>
       <button class="button button-secondary" id="admin-active-cancel-button" type="button">Close</button>
+    </div>
+  </dialog>
+
+  <dialog class="detail-dialog wallet-dialog" id="wallet-dialog" aria-labelledby="wallet-dialog-title">
+    <div class="dialog-header">
+      <div><p class="eyebrow">USER-SIGNED REGISTRATION</p><h2 id="wallet-dialog-title">Connect a browser wallet</h2></div>
+      <button class="icon-button wallet-dialog-close" type="button" aria-label="Close wallet dialog">×</button>
+    </div>
+    <div class="dialog-body">
+      <p class="wallet-chain-status" id="wallet-chain-status" role="status" aria-live="polite">Choose a wallet provider to continue.</p>
+      <div class="wallet-provider-list" id="wallet-provider-list"></div>
+      <div class="wallet-dialog-actions">
+        <button class="button button-secondary hidden" id="wallet-switch-chain" type="button">Switch network</button>
+        <button class="button button-danger hidden" id="wallet-disconnect" type="button">Disconnect wallet</button>
+      </div>
     </div>
   </dialog>
 

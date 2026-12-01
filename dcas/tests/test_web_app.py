@@ -19,7 +19,7 @@ from werkzeug.serving import make_server
 
 import dcas.desktop_client as desktop_client
 import scripts.start_host as start_host
-from dcas.api.server import create_app
+from dcas.api.server import RATE_GROUP_BY_ENDPOINT, create_app
 from dcas.desktop_client import LoopbackProxyServer
 from dcas.run_server import load_env_file, main as run_server_main, parse_args
 from scripts.build_desktop_client import main as build_desktop_client
@@ -54,6 +54,10 @@ class TestWebApp(unittest.TestCase):
                 "DCAS_RATE_LIMIT_WINDOW_SECONDS": "60",
                 "DCAS_RATE_LIMIT_AUDIT": "30",
                 "DCAS_RATE_LIMIT_CHALLENGE": "60",
+                "DCAS_IPFS_API_URL": "",
+                "DCAS_BLOCKCHAIN_RPC_URL": "",
+                "DCAS_BLOCKCHAIN_CONTRACT_ADDRESS": "",
+                "DCAS_BLOCKCHAIN_PRIVATE_KEY": "",
             },
             clear=False,
         )
@@ -640,6 +644,218 @@ class TestWebApp(unittest.TestCase):
         details = self.client.get(f"/api/file/{cid}")
         self.assertEqual(details.status_code, 200)
         self.assertEqual(details.get_json()["owner"], "tester")
+
+    def test_wallet_upload_prepare_confirm_flow_is_visible_after_verified_confirmation(self):
+        wallet = "0x" + "12" * 20
+
+        class FakeRegistry:
+            signer_available = False
+
+            def __init__(self):
+                self.confirmed_owner = "0x" + "34" * 20
+
+            def check_cid_owner(self, _cid, _owner):
+                return None
+
+            def status(self):
+                return {
+                    "enabled": True,
+                    "chain_id": 31337,
+                    "contract_address": "0x" + "56" * 20,
+                    "signer_available": False,
+                }
+
+            def prepare_user_registration(self, manifest, owner):
+                return {
+                    "dcas_cid": manifest["cid"]["cid"],
+                    "ipfs_cid": None,
+                    "chain_id": 31337,
+                    "contract_address": "0x" + "56" * 20,
+                    "from": owner,
+                    "abi": [{"name": "registerFile"}],
+                    "args": {"file_id": "0x" + "ab" * 32},
+                    "data": "0x1234",
+                }
+
+            def confirm_user_registration(self, _manifest, tx_hash):
+                return {
+                    "registered": True,
+                    "transaction_hash": tx_hash,
+                    "block_number": 12,
+                    "registered_by": self.confirmed_owner,
+                    "registered_at": 123,
+                    "metadata_cid": "",
+                    "chain_id": 31337,
+                    "contract_address": "0x" + "56" * 20,
+                }
+
+        registry = FakeRegistry()
+        self.app.config["DCAS_APP_TOKEN"] = "test-app-token"
+        self.app.extensions["dcas"]["blockchain_registry"] = registry
+        self.assertEqual(self.client.get("/api/blockchain/status").status_code, 200)
+        self.assertEqual(self.client.get("/api/network/status").status_code, 200)
+        invite_only = self.client.get("/api/overview")
+        self.assertEqual(invite_only.status_code, 401)
+        self.assertEqual(
+            self.client.get(
+                "/api/overview",
+                headers={"X-App-Token": "test-app-token"},
+            ).status_code,
+            200,
+        )
+
+        prepared = self.client.post(
+            "/api/upload/text",
+            json={
+                "content": "wallet registered public content",
+                "filename": "wallet.txt",
+                "registration_mode": "wallet",
+                "wallet_address": wallet,
+            },
+        )
+        self.assertEqual(prepared.status_code, 201)
+        prepared_data = prepared.get_json()
+        cid = prepared_data["cid"]
+        self.assertEqual(prepared_data["wallet_registration"]["dcas_cid"], cid)
+        self.assertEqual(prepared_data["wallet_registration"]["contract_address"], "0x" + "56" * 20)
+        invite_headers = {"X-App-Token": "test-app-token"}
+        self.assertEqual(
+            self.client.get("/api/files", headers=invite_headers).get_json()["count"],
+            0,
+        )
+        self.assertEqual(
+            self.client.get(
+                "/api/search?q=wallet",
+                headers=invite_headers,
+            ).get_json()["count"],
+            0,
+        )
+
+        rejected = self.client.post(
+            "/api/blockchain/confirm",
+            json={"dcas_cid": cid, "tx_hash": "0x" + "11" * 32},
+        )
+        self.assertEqual(rejected.status_code, 400)
+        self.assertEqual(
+            self.client.get("/api/files", headers=invite_headers).get_json()["count"],
+            0,
+        )
+
+        registry.confirmed_owner = wallet
+        confirmed = self.client.post(
+            "/api/blockchain/confirm",
+            json={"dcas_cid": cid, "tx_hash": "0x" + "22" * 32},
+        )
+        self.assertEqual(confirmed.status_code, 200)
+        self.assertEqual(confirmed.get_json()["blockchain"]["registered_by"], wallet)
+        files = self.client.get(
+            "/api/files",
+            headers=invite_headers,
+        ).get_json()["files"]
+        self.assertEqual(len(files), 1)
+        self.assertEqual(files[0]["cid"], cid)
+        self.assertEqual(files[0]["owner"], wallet)
+        manifest = self.app.extensions["dcas"]["metadata"].get_manifest(cid)
+        self.assertEqual(manifest["owner"], wallet)
+        self.assertEqual(manifest["blockchain"]["tx_hash"], "0x" + "22" * 32)
+
+    def test_wallet_confirmation_uses_write_rate_limit(self):
+        wallet = "0x" + "12" * 20
+
+        class FakeRegistry:
+            signer_available = False
+
+            def check_cid_owner(self, _cid, _owner):
+                return None
+
+            def prepare_user_registration(self, manifest, owner):
+                return {
+                    "dcas_cid": manifest["cid"]["cid"],
+                    "ipfs_cid": None,
+                    "chain_id": 31337,
+                    "contract_address": "0x" + "56" * 20,
+                    "from": owner,
+                    "abi": [{"name": "registerFile"}],
+                    "args": {},
+                    "data": "0x1234",
+                }
+
+            def confirm_user_registration(self, _manifest, tx_hash):
+                return {
+                    "registered": True,
+                    "transaction_hash": tx_hash,
+                    "registered_by": wallet,
+                    "registered_at": 123,
+                    "metadata_cid": "",
+                    "chain_id": 31337,
+                    "contract_address": "0x" + "56" * 20,
+                }
+
+        self.assertEqual(RATE_GROUP_BY_ENDPOINT["confirm_wallet_registration"], "write")
+        self.app.extensions["dcas"]["blockchain_registry"] = FakeRegistry()
+        self.app.config["DCAS_ENABLE_RATE_LIMIT"] = True
+        self.app.config["DCAS_WRITE_RATE_LIMIT"] = 1
+        self.app.config["DCAS_RATE_LIMIT_LOCALHOST"] = True
+        prepared = self.client.post(
+            "/api/upload/text",
+            json={
+                "content": "rate limited wallet registration",
+                "registration_mode": "wallet",
+                "wallet_address": wallet,
+            },
+        )
+        self.assertEqual(prepared.status_code, 201)
+        cid = prepared.get_json()["cid"]
+        self.app.extensions["dcas_rate_limit_buckets"].clear()
+        payload = {"dcas_cid": cid, "tx_hash": "0x" + "22" * 32}
+
+        confirmed = self.client.post("/api/blockchain/confirm", json=payload)
+        limited = self.client.post("/api/blockchain/confirm", json=payload)
+        self.assertEqual(confirmed.status_code, 200)
+        self.assertEqual(limited.status_code, 429)
+
+    def test_ipfs_upload_pins_encrypted_envelope_and_supports_verify_and_download_fallback(self):
+        source = b"content pinned as encrypted envelope"
+
+        class FakeIPFS:
+            def __init__(self):
+                self.envelope = None
+
+            def add_bytes(self, data, filename):
+                self.envelope = data
+                self.filename = filename
+                return {"cid": "bafy-raw-ipfs-cid", "size": len(data)}
+
+            def retrieve_bytes(self, cid):
+                if cid != "bafy-raw-ipfs-cid":
+                    raise AssertionError("Unexpected IPFS CID")
+                return self.envelope
+
+        ipfs = FakeIPFS()
+        self.app.extensions["dcas"]["ipfs_client"] = ipfs
+        uploaded = self.client.post(
+            "/api/upload",
+            data={"file": (io.BytesIO(source), "encrypted.txt")},
+            content_type="multipart/form-data",
+        )
+        self.assertEqual(uploaded.status_code, 201)
+        result = uploaded.get_json()
+        cid = result["cid"]
+        self.assertEqual(result["ipfs"]["cid"], "bafy-raw-ipfs-cid")
+        self.assertNotEqual(ipfs.envelope, source)
+        components = self.app.extensions["dcas"]
+        self.assertEqual(components["storage_encryptor"].decrypt(ipfs.envelope), source)
+        manifest = components["metadata"].get_manifest(cid)
+        self.assertEqual(manifest["ipfs"]["cid"], "bafy-raw-ipfs-cid")
+
+        verified = self.client.post(f"/api/verify/{cid}/ipfs")
+        self.assertEqual(verified.status_code, 200)
+        self.assertTrue(verified.get_json()["matches"])
+
+        with patch.object(components["network"], "retrieve_file", return_value=None):
+            downloaded = self.client.get(f"/api/download/{cid}")
+        self.assertEqual(downloaded.status_code, 200)
+        self.assertEqual(downloaded.data, source)
 
         verification = self.client.post(f"/api/verify/{cid}")
         self.assertEqual(verification.status_code, 200)
