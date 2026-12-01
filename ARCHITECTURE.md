@@ -23,14 +23,15 @@ The server coordinates uploads, manifests, access control, and retrieval. The st
 
 | Component | Technologies | Responsibility |
 | --- | --- | --- |
-| Dashboard | HTML, CSS, vanilla JavaScript, Flask templates | Browse, search, download, verify, upload, connect injected wallets |
-| Wallet connection | EIP-6963 provider discovery, EIP-1193 requests | Discover browser wallets, request account/network access, send user-approved transactions |
+| Dashboard | HTML, CSS, vanilla JavaScript, Flask/Jinja templates | Browse, search, download, verify, upload, connect injected wallets |
+| Wallet connection | EIP-6963 provider discovery, EIP-1193 `window.ethereum` requests | Discover browser wallets, request account/network access, send user-approved transactions; no frontend wagmi, viem, or web3.js dependency |
 | API and server | Python, Flask, Waitress | Public REST API, upload orchestration, access and Admin authorization |
-| Content identity | SHA-256, content-addressed IDs, Merkle trees | Identify content and verify file/chunk integrity |
-| Storage | Python storage nodes, XOR 2-of-3 pairing PoR, AES-256-GCM | Encrypt and distribute coded storage data, then retrieve and authenticate it |
-| Metadata | SQLite by default; optional MongoDB | Store file manifests, owner labels, IPFS/registry pointers, and audit events |
+| Content identity | SHA-256 via Python `hashlib`, content-addressed IDs, Merkle trees | Identify content and verify file/chunk integrity |
+| Storage | Python storage nodes, custom XOR 2-of-3 pairing PoR, `cryptography` (`AESGCM`), `py-ecc`; optional `py_arkworks_bls12381` accelerator | Encrypt and distribute coded storage data, then retrieve and authenticate it |
+| Metadata | Python `sqlite3` by default; optional MongoDB via `pymongo` | Store file manifests, owner labels, IPFS/registry pointers, and audit events |
 | Optional IPFS | Kubo HTTP RPC, `requests` | Pin and retrieve encrypted storage envelopes |
-| Optional blockchain | Solidity 0.8.24, Web3.py, `web3.js`-compatible wallet RPC | Record file owner, content hash, Merkle root, timestamp, and optional IPFS metadata CID |
+| Optional blockchain | Solidity 0.8.24, Web3.py (`web3`), `py-solc-x` (`solcx`) for deployment | Record file owner, content hash, Merkle root, timestamp, and optional IPFS metadata CID |
+| Demo CLI | `rich` | Format demo output and tables |
 | Desktop launch | PyWebView and a loopback proxy | Provide a desktop shell around the local web application |
 
 ## Public file upload
@@ -69,6 +70,8 @@ Optional integrations:
 - Set `DCAS_IPFS_API_URL=http://127.0.0.1:5001` to enable local Kubo pinning and retrieval.
 - Set `DCAS_BLOCKCHAIN_RPC_URL`, `DCAS_BLOCKCHAIN_CHAIN_ID`, and `DCAS_BLOCKCHAIN_CONTRACT_ADDRESS` to enable registry verification and user-signed registration.
 - Set `DCAS_BLOCKCHAIN_PRIVATE_KEY` only when enabling the optional server-signed Admin fallback. Keep it outside source control and restrict access to it.
+
+For local browser-wallet testing, Anvil can provide an EVM RPC at `http://127.0.0.1:8545` with chain ID `31337`. Its test ETH has no real-world value, and stopping Anvil resets the local chain, including deployed contracts and registrations. Never use Anvil's publicly known test keys with real funds or on a public network. See [BLOCKCHAIN_REGISTRY.md](./BLOCKCHAIN_REGISTRY.md) for the setup steps.
 
 Storage encryption and PoR keys must be backed up securely. Losing the storage encryption key makes stored ciphertext unavailable; losing PoR key material can prevent storage operations. Keep backups encrypted and separate from the server.
 
