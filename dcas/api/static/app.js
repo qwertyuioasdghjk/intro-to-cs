@@ -67,6 +67,7 @@ async function api(path, options = {}) {
   const publicWalletRequest = isPublicWalletApi(path, options);
   const requestOptions = { ...options };
   delete requestOptions.publicWallet;
+  const { responseType, ...fetchOptions } = requestOptions;
   const headers = new Headers(requestOptions.headers || {});
   if (APP_TOKEN_REQUIRED && !publicWalletRequest) {
     if (appAuthRejected) throw new Error("The app invite code was rejected. Reload the page to try again.");
@@ -78,7 +79,7 @@ async function api(path, options = {}) {
     }
     headers.set("X-App-Token", token);
   }
-  const response = await fetch(path, { ...requestOptions, headers });
+  const response = await fetch(path, { ...fetchOptions, headers });
   const contentType = response.headers.get("content-type") || "";
   const payload = contentType.includes("application/json") ? await response.json() : null;
   if (!response.ok) {
@@ -88,7 +89,25 @@ async function api(path, options = {}) {
     }
     throw new Error(payload?.error || payload?.message || `Request failed (${response.status})`);
   }
-  return payload;
+  return responseType === "blob" ? response.blob() : payload;
+}
+
+async function downloadFile(cid, filename) {
+  try {
+    const blob = await api(`/api/download/${encodeURIComponent(cid)}`, {
+      responseType: "blob"
+    });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    if (filename) link.download = filename;
+    document.body.append(link);
+    link.click();
+    link.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 0);
+  } catch (error) {
+    showToast(error.message || "Could not download file.", true);
+  }
 }
 
 function node(tag, className, text) {
@@ -1501,6 +1520,10 @@ $("#upload-form").addEventListener("submit", async (event) => {
     $("#file-hint").textContent = "Any file type · Automatically split and replicated";
     pendingUploadFile = null;
     uploadDialog.close();
+    $("#search-input").value = "";
+    $("#filter-type").value = "all";
+    $("#filter-owner").value = "all";
+    applyActiveNav("files");
     await loadDashboard();
   } catch (error) {
     showToast(`Upload failed: ${error.message}`, true);
@@ -1688,7 +1711,7 @@ contextMenu.addEventListener("click", async (event) => {
   const action = btn.dataset.ctxAction;
   closeMenus();
   if (action === "details") openFile(target);
-  if (action === "download") window.location.href = `/api/download/${encodeURIComponent(target.cid)}`;
+  if (action === "download") downloadFile(target.cid, target.filename);
   if (action === "verify") verifySelectedFile("full", null, target);
   if (action === "copy-cid") {
     try {
@@ -1702,6 +1725,14 @@ contextMenu.addEventListener("click", async (event) => {
 });
 
 document.addEventListener("click", (event) => {
+  const downloadLink = event.target.closest('a[href^="/api/download/"]');
+  if (downloadLink) {
+    event.preventDefault();
+    const downloadPath = new URL(downloadLink.href, window.location.origin).pathname;
+    const cid = decodeURIComponent(downloadPath.slice("/api/download/".length));
+    downloadFile(cid, downloadLink.download);
+    return;
+  }
   if (!event.target.closest("#file-context-menu") && !event.target.closest("#new-menu") && !event.target.closest("#new-button")) {
     closeMenus();
   }

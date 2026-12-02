@@ -8,6 +8,7 @@ dist/
 .env
 .env.*
 !.env.example
+dcas-setup.json
 dcas_api_metadata.db*
 dcas_api_network/
 **/.dcas-storage-key

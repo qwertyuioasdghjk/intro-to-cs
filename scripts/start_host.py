@@ -21,8 +21,7 @@ QUICK_TUNNEL_URL = re.compile(
     r"https://[a-z0-9-]+\.trycloudflare\.com",
     re.IGNORECASE,
 )
-SERVER_URL = "http://127.0.0.1:5000"
-HEALTH_URL = SERVER_URL + "/api/health"
+DEFAULT_SERVER_PORT = 5000
 HEALTH_TIMEOUT_SECONDS = 120
 TUNNEL_TIMEOUT_SECONDS = 120
 
@@ -85,6 +84,16 @@ def ensure_server_port_available(host="127.0.0.1", port=5000):
         ) from error
 
 
+def configured_server_port(host_config):
+    try:
+        port = int(host_config.get("DCAS_HOST_PORT", DEFAULT_SERVER_PORT))
+    except (TypeError, ValueError) as error:
+        raise RuntimeError("DCAS_HOST_PORT must be an integer.") from error
+    if not 1 <= port <= 65535:
+        raise RuntimeError("DCAS_HOST_PORT must be between 1 and 65535.")
+    return port
+
+
 def extract_quick_tunnel_url(line):
     match = QUICK_TUNNEL_URL.search(line)
     return match.group(0) if match else None
@@ -132,13 +141,21 @@ def report_sqlite_checkpoint(row):
         )
 
 
-def wait_for_health(process, stop_event, timeout=HEALTH_TIMEOUT_SECONDS):
+def wait_for_health(
+    process,
+    stop_event,
+    timeout=HEALTH_TIMEOUT_SECONDS,
+    health_url=None,
+):
+    health_url = health_url or (
+        f"http://127.0.0.1:{DEFAULT_SERVER_PORT}/api/health"
+    )
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline and not stop_event.is_set():
         if process.poll() is not None:
             raise RuntimeError("The DCAS server exited before becoming healthy.")
         try:
-            with urllib.request.urlopen(HEALTH_URL, timeout=2) as response:
+            with urllib.request.urlopen(health_url, timeout=2) as response:
                 if response.status == 200:
                     return
         except (OSError, urllib.error.URLError):
@@ -227,14 +244,17 @@ def _print_connection_summary(server_url, app_token, admin_token):
 
 def run_host(project_root=None):
     project_root = Path(project_root or Path(__file__).resolve().parent.parent)
+    env_path = project_root / ".env"
+    host_settings = read_env_file(env_path)
     try:
-        ensure_server_port_available()
+        server_port = configured_server_port(host_settings)
+        ensure_server_port_available(port=server_port)
     except RuntimeError as error:
         print(f"Host startup failed: {error}", flush=True)
         return 1
 
-    env_path = project_root / ".env"
     host_config = initialize_host_environment(env_path)
+    server_url = f"http://127.0.0.1:{server_port}"
 
     cloudflared = shutil.which("cloudflared")
     if not cloudflared:
@@ -268,23 +288,33 @@ def run_host(project_root=None):
     try:
         sleep_prevented = _prevent_system_sleep()
         server_process = subprocess.Popen(
-            [sys.executable, "-m", "dcas.run_server"],
+            [
+                sys.executable,
+                "-m",
+                "dcas.run_server",
+                "--port",
+                str(server_port),
+            ],
             cwd=str(project_root),
             env=server_env,
             creationflags=process_group_flag,
         )
         print("Starting DCAS server...", flush=True)
-        wait_for_health(server_process, stop_event)
+        wait_for_health(
+            server_process,
+            stop_event,
+            health_url=f"{server_url}/api/health",
+        )
         print("DCAS server is healthy.", flush=True)
 
         tunnel_name = host_config.get("DCAS_TUNNEL_NAME", "").strip()
         tunnel_command = [cloudflared, "tunnel"]
         if tunnel_name:
             tunnel_command.extend(
-                ["run", "--url", SERVER_URL, tunnel_name]
+                ["run", "--url", server_url, tunnel_name]
             )
         else:
-            tunnel_command.extend(["--url", SERVER_URL])
+            tunnel_command.extend(["--url", server_url])
 
         tunnel_process = subprocess.Popen(
             tunnel_command,

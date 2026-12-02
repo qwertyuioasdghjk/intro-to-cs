@@ -27,6 +27,7 @@ from dcas.run_server import load_env_file, main as run_server_main, parse_args
 from scripts.build_desktop_client import main as build_desktop_client
 from scripts.start_host import (
     checkpoint_sqlite_wal,
+    configured_server_port,
     extract_quick_tunnel_url,
     ensure_server_port_available,
     initialize_host_environment,
@@ -1653,6 +1654,14 @@ class TestWebApp(unittest.TestCase):
         occupied.listen()
         with self.assertRaisesRegex(RuntimeError, "is already in use"):
             ensure_server_port_available("127.0.0.1", occupied.getsockname()[1])
+
+    def test_host_port_configuration_defaults_and_validates(self):
+        self.assertEqual(configured_server_port({}), 5000)
+        self.assertEqual(configured_server_port({"DCAS_HOST_PORT": "5002"}), 5002)
+        with self.assertRaisesRegex(RuntimeError, "must be an integer"):
+            configured_server_port({"DCAS_HOST_PORT": "not-a-port"})
+        with self.assertRaisesRegex(RuntimeError, "between 1 and 65535"):
+            configured_server_port({"DCAS_HOST_PORT": "70000"})
 
     def test_extract_quick_tunnel_url_from_cloudflared_logs(self):
         log_line = (

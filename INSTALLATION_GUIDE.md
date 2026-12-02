@@ -120,6 +120,52 @@ Anvil is a local simulated blockchain at `http://127.0.0.1:8545`, Chain ID `3133
 
 Continue with [BLOCKCHAIN_REGISTRY.md](./BLOCKCHAIN_REGISTRY.md) to deploy the DCAS registry, configure the app, and connect MetaMask.
 
+### Automate local registry setup (Windows)
+
+Open PowerShell and enter the full path to the project folder that contains `setup-dcas.ps1`. This avoids assuming a particular Windows username or drive:
+
+```powershell
+$projectPath = Read-Host "Enter the full path to your DCAS project folder"
+Set-Location -LiteralPath $projectPath
+powershell -NoProfile -ExecutionPolicy Bypass -File .\setup-dcas.ps1 -WhatIf
+powershell -NoProfile -ExecutionPolicy Bypass -File .\setup-dcas.ps1
+```
+
+Run the first command to preview the setup. If the plan looks correct, run the second command. Do not type the PowerShell prompt characters (such as `PS>` or `>>`).
+
+The script starts Anvil if needed, deploys the contract, updates the blockchain settings in `.env` without replacing existing tokens, and launches `Start-DCAS-Host.bat` by default. It requires Foundry and, when host launch is enabled, `cloudflared`. Stop an already running host before setup so it can load the updated `.env`.
+
+#### What Anvil and Forge do
+
+The setup runs these steps in order:
+
+1. **Anvil** provides the local test blockchain at the configured RPC URL, normally `http://127.0.0.1:8545` on chain `31337`. If that port is already listening, the script reuses the service only if its chain ID matches the configuration.
+2. **Forge** runs `forge create --broadcast` with the configured deployer key. This sends a deployment transaction to the active chain; it is not just a compile or preview. The script reads the deployed contract address from Forge's output and checks that contract code exists on the chain.
+3. The script writes the RPC URL, chain ID, new contract address, host port, and IPFS setting to `.env`, preserving unrelated existing settings such as the app invite and admin tokens.
+4. If `launch_host_after_setup` is `true`, it launches the DCAS host, which starts the web app and Cloudflare Tunnel, then checks the local blockchain-status endpoint.
+
+The `-WhatIf` command only shows the planned configuration and performs none of these actions. Each real run deploys a new contract, even when reusing an already-running Anvil chain. If Anvil is stopped and restarted, its temporary chain and previous deployment are lost, so run setup again to deploy a fresh contract. Keep Anvil running while testing wallet uploads.
+
+Set `host_port` in `dcas-setup.json` to choose the local DCAS port (the default is `5002`). The host launcher and Cloudflare Tunnel will both use this port. The Cloudflare Quick Tunnel still generates a temporary random public URL; choosing a local port does not make that public URL stable.
+
+IPFS pinning is disabled by default (`ipfs.enabled: false`), so no Kubo API port or credentials are needed. To enable it, start local Kubo and set `ipfs.enabled` to `true`; the configured API must be a loopback Kubo endpoint that does not require authentication. The script writes its URL to `DCAS_IPFS_API_URL` and rejects collisions with the DCAS host and Anvil ports.
+
+`dcas-setup.json` and `.env` are Git-ignored. The default deployer key is Anvil's public Account #0 test key: use it only on the local Anvil chain, never with real funds or a public network. If Anvil is restarted, its chain and contract are reset; rerun setup to deploy a fresh registry.
+
+### After setup: connect MetaMask and test an upload
+
+1. Keep the Anvil and `Start-DCAS-Host` windows open. In the host window, copy the **Server URL** and **App Invite Code**. Do not share the Admin Token.
+2. On the same computer as Anvil, open `http://127.0.0.1:5002` (or use the `host_port` value from `dcas-setup.json`). If DCAS asks for an app invite code, enter the one printed by the host. To use [DCAS.exe](./dist/DCAS.exe), enter the printed Server URL and App Invite Code when it prompts.
+3. In MetaMask, add or select the local Anvil network:
+   - RPC URL: `http://127.0.0.1:8545`
+   - Chain ID: `31337`
+   - Currency symbol: `ETH`
+4. Import Anvil **Account #0** into a development-only MetaMask account using the private key printed in the Anvil window. Confirm MetaMask is switched to Chain ID `31337`.
+5. In DCAS, choose **Connect Wallet** and select that account. Upload a non-sensitive **public test file** and approve the transaction in MetaMask.
+6. After the transaction is confirmed, open **Public files**. The uploaded file should appear with the connected wallet address in the **OWNER** column.
+
+The Cloudflare URL is useful for opening DCAS from another device, but the local Anvil RPC address `127.0.0.1:8545` only reaches Anvil on the current computer. For this local-chain wallet test, use a browser and MetaMask on the same computer as Anvil. Do not expose Anvil's unauthenticated RPC publicly or use its default test key on a public network.
+
 ## 4. Install MetaMask for browser wallet testing
 
 MetaMask is only needed if you want to test wallet-signed registration through the browser.
