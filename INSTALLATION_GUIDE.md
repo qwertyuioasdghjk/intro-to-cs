@@ -1,0 +1,152 @@
+# DCAS Installation Guide (Windows)
+
+This guide covers the tools you may need to run DCAS on Windows. The core dashboard needs Python and the packages in `requirements.txt`. Kubo/IPFS, Foundry/Anvil, and MetaMask are optional tools for their respective integrations.
+
+## What to install
+
+| Tool | Required? | Used for |
+| --- | --- | --- |
+| Python 3.11–3.13 | Yes | Running the Flask API and storage network. Python 3.13 is used by this project environment. |
+| DCAS Python packages | Yes | Installed from `requirements.txt`. |
+| Kubo (`ipfs`) | Optional | Pinning encrypted file envelopes to IPFS. |
+| Foundry (`forge`, `anvil`) | Optional | Deploying/testing the EVM registry and running a local test chain. |
+| MetaMask | Optional | Signing wallet registrations in the browser. |
+| Git | Optional | Cloning the project or using some Foundry commands. It is not needed if you already have the project files. |
+
+You do not need Node.js to run the DCAS dashboard.
+
+## 1. Install Python and DCAS packages
+
+1. Download Python from [python.org](https://www.python.org/downloads/windows/). Python 3.13 is a tested choice for this project; use a 64-bit installer on a typical 64-bit Windows computer.
+2. In the installer, enable **Add python.exe to PATH**.
+3. Open a new PowerShell terminal in the project directory (the directory containing `requirements.txt`) and verify Python:
+
+   ```powershell
+   py -3.13 --version
+   ```
+
+4. Create a virtual environment and install the project dependencies:
+
+   ```powershell
+   py -3.13 -m venv .venv
+   .\.venv\Scripts\python.exe -m pip install --upgrade pip
+   .\.venv\Scripts\python.exe -m pip install -r requirements.txt
+   ```
+
+5. Start DCAS:
+
+   ```powershell
+   .\.venv\Scripts\python.exe -m dcas.run_server
+   ```
+
+   Open `http://127.0.0.1:5000`. Stop the server with **Ctrl+C** in its terminal.
+
+If `py -3.13` is not recognized, install the Python launcher from the Python installer or use the full path to your Python executable.
+
+## 2. Install Kubo for optional IPFS storage
+
+Kubo is optional. DCAS can still store and serve files across its storage nodes without it.
+
+1. Open the official [Kubo installation guide](https://docs.ipfs.tech/install/command-line/) and download the latest Windows binary from [dist.ipfs.tech](https://dist.ipfs.tech/#kubo). Choose the Windows archive that matches your computer (usually Windows amd64).
+2. Extract the archive. Locate `ipfs.exe` and place it in a stable folder, for example `%USERPROFILE%\Tools\Kubo`.
+3. Add the folder containing `ipfs.exe` to your Windows **User PATH** (Settings → System → About → Advanced system settings → Environment Variables). Open a new PowerShell terminal and verify:
+
+   ```powershell
+   ipfs version
+   ```
+
+4. Initialize the local Kubo repository once, then start the daemon:
+
+   ```powershell
+   ipfs init
+   ipfs daemon
+   ```
+
+   Keep this terminal open while DCAS uses Kubo. The local Kubo API defaults to `http://127.0.0.1:5001`. In another terminal, confirm the daemon is reachable:
+
+   ```powershell
+   ipfs id
+   ```
+
+5. To enable Kubo for DCAS, set this environment variable in the same terminal where you start the DCAS server:
+
+   ```powershell
+   $env:DCAS_IPFS_API_URL = "http://127.0.0.1:5001"
+   .\.venv\Scripts\python.exe -m dcas.run_server --port 5002
+   ```
+
+   Then check `http://127.0.0.1:5002/api/ipfs/status`.
+
+**Port note:** Kubo uses port `5001` for its API. The blockchain walkthrough also uses `5001` for the DCAS web app when Kubo is not running. If you run both services on one computer, give DCAS another free port (the example above uses `5002`). Keep Kubo bound to loopback; do not expose its API to the public internet.
+
+For storage limits, peer configuration, and how DCAS pins encrypted envelopes, see [DECENTRALIZED_STORAGE.md](./DECENTRALIZED_STORAGE.md).
+
+## 3. Install Foundry for optional blockchain testing
+
+Foundry provides `forge` for deploying/testing contracts and `anvil` for a local development blockchain. Its official installer supports Windows PowerShell.
+
+1. Open PowerShell and install the official `foundryup` launcher:
+
+   ```powershell
+   $bin = "$env:USERPROFILE\.foundry\bin"
+   New-Item -ItemType Directory -Force -Path $bin | Out-Null
+   Invoke-WebRequest https://github.com/foundry-rs/foundryup/releases/latest/download/foundryup_win32_amd64.exe -OutFile "$bin\foundryup.exe"
+   $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
+   if ($userPath -notlike "*$bin*") {
+       [Environment]::SetEnvironmentVariable("Path", "$userPath;$bin", "User")
+   }
+   $env:Path = "$bin;$env:Path"
+   foundryup
+   ```
+
+2. Verify the tools:
+
+   ```powershell
+   forge --version
+   anvil --version
+   ```
+
+If PowerShell says the commands are not found, close and reopen the terminal so it reloads your User PATH.
+
+### Start a local Anvil chain
+
+From the project directory, start Anvil and keep its terminal open:
+
+```powershell
+anvil --host 127.0.0.1 --port 8545 --chain-id 31337
+```
+
+Anvil is a local simulated blockchain at `http://127.0.0.1:8545`, Chain ID `31337`. Its pre-funded accounts use public test keys and fake ETH with no real-world value. **Never send real funds to Anvil's default keys or use those keys on a public network.** Stopping Anvil resets its temporary chain and deployed contracts.
+
+Continue with [BLOCKCHAIN_REGISTRY.md](./BLOCKCHAIN_REGISTRY.md) to deploy the DCAS registry, configure the app, and connect MetaMask.
+
+## 4. Install MetaMask for browser wallet testing
+
+MetaMask is only needed if you want to test wallet-signed registration through the browser.
+
+1. Download the extension through the official [MetaMask download page](https://metamask.io/download/), which links to the browser's extension store.
+2. Open the DCAS local Anvil instructions in [BLOCKCHAIN_REGISTRY.md](./BLOCKCHAIN_REGISTRY.md) and add the custom Anvil network:
+   - RPC URL: `http://127.0.0.1:8545`
+   - Chain ID: `31337`
+   - Currency symbol: `ETH`
+3. Import an Anvil test account only into a development wallet used for this local chain.
+
+Anvil's well-known private keys are public and disposable. Never import one into a wallet containing real funds, and never enter a real Secret Recovery Phrase or private key into DCAS.
+
+## Service and port quick reference
+
+| Service | Default address | Purpose |
+| --- | --- | --- |
+| DCAS web app | `http://127.0.0.1:5000` | Dashboard and HTTP API. Use another free port if needed. |
+| Kubo API | `http://127.0.0.1:5001` | Optional local IPFS daemon API; keep private to the computer. |
+| Anvil RPC | `http://127.0.0.1:8545` | Optional local EVM chain for development/testing. |
+
+The DCAS web port can be changed with `--port XXXX`. This does not change Kubo's API port, Anvil's RPC port, or the registry settings. Configure the relevant integration and start its service separately.
+
+## Further reading
+
+- [USER_GUIDE.md](./USER_GUIDE.md) — using DCAS and understanding its limits.
+- [BLOCKCHAIN_REGISTRY.md](./BLOCKCHAIN_REGISTRY.md) — deploying the registry and testing with Anvil and MetaMask.
+- [DECENTRALIZED_STORAGE.md](./DECENTRALIZED_STORAGE.md) — configuring Kubo and IPFS.
+- [Foundry installation documentation](https://getfoundry.sh/introduction/installation/).
+- [Kubo installation documentation](https://docs.ipfs.tech/install/command-line/).

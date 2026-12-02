@@ -52,7 +52,14 @@ function isPublicWalletApi(path, options) {
   ) return true;
   return (
     options.publicWallet === true
-    && (pathname === "/api/upload" || pathname === "/api/upload/text")
+    && (
+      pathname === "/api/wallet/challenge"
+      || pathname === "/api/upload"
+      || pathname === "/api/upload/text"
+      || /^\/api\/file\/[^/]+$/.test(pathname)
+      || pathname === "/api/folders"
+      || /^\/api\/folders\/[^/]+(?:\/files(?:\/[^/]+)?)?$/.test(pathname)
+    )
   );
 }
 
@@ -160,6 +167,49 @@ function adminHeaders() {
   return { "X-Admin-Token": token };
 }
 
+async function ownershipRequestOptions(path, method, body) {
+  const bodyText = body === undefined ? "" : JSON.stringify(body);
+  const requestOptions = { method };
+  if (body !== undefined) {
+    requestOptions.headers = { "Content-Type": "application/json" };
+    requestOptions.body = bodyText;
+  }
+  if (adminAuthorized) {
+    requestOptions.headers = { ...requestOptions.headers, ...adminHeaders() };
+    return requestOptions;
+  }
+  if (!walletProvider || !walletAddress) {
+    throw new Error("Connect the wallet that owns this item, or unlock Admin Mode.");
+  }
+  const challenge = await api("/api/wallet/challenge", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      wallet_address: walletAddress,
+      method,
+      path,
+      body: bodyText
+    }),
+    publicWallet: true
+  });
+  const messageHex = `0x${Array.from(
+    new TextEncoder().encode(challenge.message),
+    (byte) => byte.toString(16).padStart(2, "0")
+  ).join("")}`;
+  const signature = await walletProvider.request({
+    method: "personal_sign",
+    params: [messageHex, walletAddress]
+  });
+  requestOptions.headers = {
+    ...requestOptions.headers,
+    "X-Wallet-Address": walletAddress,
+    "X-Wallet-Nonce": challenge.nonce,
+    "X-Wallet-Signature": signature
+  };
+  requestOptions.publicWallet = true;
+  return requestOptions;
+}
+
 function accessHeaders() {
   if (!ACCESS_TOKEN_REQUIRED) return {};
   return { "X-Access-Token": promptForAccessToken("Enter the DCAS access token.") };
@@ -177,6 +227,28 @@ function appInviteMessage() {
 
 function walletAddressLabel(address) {
   return address ? `${address.slice(0, 6)}...${address.slice(-4)}` : "";
+}
+
+function canManageFile(file) {
+  return adminAuthorized || Boolean(
+    walletAddress
+    && file.wallet_owner
+    && file.wallet_owner.toLowerCase() === walletAddress.toLowerCase()
+  );
+}
+
+function canManageFolder(folder) {
+  return adminAuthorized || Boolean(
+    walletAddress
+    && folder.owner
+    && folder.owner.toLowerCase() === walletAddress.toLowerCase()
+  );
+}
+
+function updateOwnershipControls() {
+  const canManageOwnItems = adminAuthorized || Boolean(walletAddress);
+  $("#public-folder-create-form").classList.toggle("hidden", !canManageOwnItems);
+  $("#public-folder-add-form").classList.toggle("hidden", !canManageOwnItems);
 }
 
 function walletOnRegistryChain() {
@@ -289,6 +361,13 @@ function renderWalletState() {
   );
   renderWalletProviders();
   renderUploadAccess();
+  updateOwnershipControls();
+  if (dashboardLoaded) {
+    renderFiles();
+    renderPublicFolders();
+  } else {
+    renderPublicFolderSelectors();
+  }
 }
 
 function announceInjectedWallet(detail) {
@@ -473,10 +552,7 @@ function renderAdminState() {
   $("#admin-unlock-form").classList.toggle("hidden", adminAuthorized);
   $("#admin-active-actions").classList.toggle("hidden", !adminAuthorized);
 
-  $("#public-folder-create-form").classList.toggle("hidden", !adminAuthorized);
-  $("#public-folder-add-form").classList.toggle("hidden", !adminAuthorized);
-  $("#ctx-delete-divider").classList.toggle("hidden", !adminAuthorized);
-  $("#ctx-delete-btn").classList.toggle("hidden", !adminAuthorized);
+  updateOwnershipControls();
 
   if (dashboardLoaded) {
     renderFiles();
@@ -581,6 +657,9 @@ function populateOwnerFilter() {
 
 function openContextMenu(file, triggerButton) {
   contextTargetFile = file;
+  const canDelete = canManageFile(file);
+  $("#ctx-delete-divider").classList.toggle("hidden", !canDelete);
+  $("#ctx-delete-btn").classList.toggle("hidden", !canDelete);
   const rect = triggerButton.getBoundingClientRect();
   contextMenu.classList.remove("hidden");
   const menuRect = contextMenu.getBoundingClientRect();
@@ -698,7 +777,7 @@ function renderFiles() {
       inspectBtn.type = "button";
       inspectBtn.addEventListener("click", () => openFile(file));
       rowActions.append(inspectBtn);
-      if (adminAuthorized) {
+      if (canManageFile(file)) {
         const deleteButton = node("button", "row-action row-action-delete", "Delete");
         deleteButton.type = "button";
         deleteButton.title = "Delete file";
@@ -757,10 +836,14 @@ function renderPublicFolders() {
       info.append(
         node("h3", "public-folder-title", folder.name),
         node("p", "public-folder-description", folder.description || "No description provided."),
-        node("div", "public-folder-meta", `${folder.file_count} ${folder.file_count === 1 ? "file" : "files"} · Created ${formatDate(folder.created_at)}`)
+        node(
+          "div",
+          "public-folder-meta",
+          `${folder.file_count} ${folder.file_count === 1 ? "file" : "files"} · Created ${formatDate(folder.created_at)}${folder.owner ? ` · Owner ${walletAddressLabel(folder.owner)}` : " · Admin-managed"}`
+        )
       );
       heading.append(info);
-      if (adminAuthorized) {
+      if (canManageFolder(folder)) {
         const actions = node("div", "public-folder-admin-actions");
         const deleteButton = node("button", "button button-danger", "Delete folder");
         deleteButton.type = "button";
@@ -791,7 +874,7 @@ function renderPublicFolders() {
           const downloadLink = node("a", "", "Download");
           downloadLink.href = `/api/download/${encodeURIComponent(file.cid)}`;
           fileActions.append(downloadLink);
-          if (adminAuthorized) {
+          if (canManageFolder(folder)) {
             const removeButton = node("button", "row-action row-action-delete", "Remove");
             removeButton.type = "button";
             removeButton.addEventListener("click", () => removePublicFolderFile(folder, file));
@@ -817,7 +900,7 @@ function renderPublicFolderSelectors() {
   const selectedFolder = folderSelect.value;
   folderSelect.replaceChildren(node("option", "", "Choose a folder"));
   folderSelect.firstChild.value = "";
-  for (const folder of allPublicFolders) {
+  for (const folder of allPublicFolders.filter(canManageFolder)) {
     const option = node("option", "", folder.name);
     option.value = folder.folder_id;
     folderSelect.append(option);
@@ -828,7 +911,7 @@ function renderPublicFolderSelectors() {
   const selectedFileCid = fileSelect.value;
   fileSelect.replaceChildren(node("option", "", "Choose a public file"));
   fileSelect.firstChild.value = "";
-  for (const file of allFiles) {
+  for (const file of allFiles.filter(canManageFile)) {
     const option = node("option", "", `${file.filename} · ${shorten(file.cid, 7)}`);
     option.value = file.cid;
     fileSelect.append(option);
@@ -852,14 +935,12 @@ async function createPublicFolder(event) {
   const button = event.submitter;
   setLoading(button, true, "Creating…");
   try {
-    const result = await api("/api/folders", {
-      method: "POST",
-      headers: { "Content-Type": "application/json", ...adminHeaders() },
-      body: JSON.stringify({
-        name: $("#public-folder-name").value.trim(),
-        description: $("#public-folder-description").value.trim()
-      })
-    });
+    const body = {
+      name: $("#public-folder-name").value.trim(),
+      description: $("#public-folder-description").value.trim()
+    };
+    const options = await ownershipRequestOptions("/api/folders", "POST", body);
+    const result = await api("/api/folders", options);
     event.target.reset();
     await loadPublicFolders();
     showToast(`Public folder "${result.name}" created.`);
@@ -877,11 +958,9 @@ async function addPublicFileToFolder(event) {
   try {
     const folderId = $("#public-folder-select").value;
     const cid = $("#public-folder-file-select").value;
-    await api(`/api/folders/${encodeURIComponent(folderId)}/files`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", ...adminHeaders() },
-      body: JSON.stringify({ cid })
-    });
+    const path = `/api/folders/${encodeURIComponent(folderId)}/files`;
+    const options = await ownershipRequestOptions(path, "POST", { cid });
+    await api(path, options);
     await loadPublicFolders();
     showToast("Public file added to the folder.");
   } catch (error) {
@@ -894,10 +973,9 @@ async function addPublicFileToFolder(event) {
 async function removePublicFolderFile(folder, file) {
   if (!window.confirm(`Remove "${file.filename}" from "${folder.name}"? The file will remain in the public library.`)) return;
   try {
-    await api(`/api/folders/${encodeURIComponent(folder.folder_id)}/files/${encodeURIComponent(file.cid)}`, {
-      method: "DELETE",
-      headers: adminHeaders()
-    });
+    const path = `/api/folders/${encodeURIComponent(folder.folder_id)}/files/${encodeURIComponent(file.cid)}`;
+    const options = await ownershipRequestOptions(path, "DELETE");
+    await api(path, options);
     await loadPublicFolders();
     showToast("File removed from the public folder.");
   } catch (error) {
@@ -908,10 +986,9 @@ async function removePublicFolderFile(folder, file) {
 async function deletePublicFolder(folder) {
   if (!window.confirm(`Delete "${folder.name}"? Its files will remain in the public library.`)) return;
   try {
-    await api(`/api/folders/${encodeURIComponent(folder.folder_id)}`, {
-      method: "DELETE",
-      headers: adminHeaders()
-    });
+    const path = `/api/folders/${encodeURIComponent(folder.folder_id)}`;
+    const options = await ownershipRequestOptions(path, "DELETE");
+    await api(path, options);
     await loadPublicFolders();
     showToast(`Public folder "${folder.name}" deleted.`);
   } catch (error) {
@@ -1055,7 +1132,7 @@ function renderInspector(file) {
   dlLink.setAttribute("download", "");
 
   actions.append(openBtn, dlLink);
-  if (adminAuthorized) {
+  if (canManageFile(file)) {
     const delBtn = node("button", "button button-danger", "Delete file");
     delBtn.type = "button";
     delBtn.addEventListener("click", () => deleteFile(file));
@@ -1305,13 +1382,12 @@ async function corruptChunk(chunkIndex, button) {
 
 async function deleteFile(file) {
   const filename = file.filename || "this file";
-  if (!window.confirm(`Delete "${filename}" from the network? This cannot be undone.`)) return;
+  if (!window.confirm(`Delete "${filename}" from DCAS storage? This cannot be undone. Its on-chain registration record will remain.`)) return;
 
   try {
-    const result = await api(`/api/file/${encodeURIComponent(file.cid)}`, {
-      method: "DELETE",
-      headers: adminHeaders()
-    });
+    const path = `/api/file/${encodeURIComponent(file.cid)}`;
+    const options = await ownershipRequestOptions(path, "DELETE");
+    const result = await api(path, options);
     if (selectedFile?.cid === file.cid) {
       selectedFile = null;
       renderInspector(null);

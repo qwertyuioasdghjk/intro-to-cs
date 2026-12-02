@@ -15,6 +15,8 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from eth_account import Account
+from eth_account.messages import encode_defunct
 from werkzeug.serving import make_server
 
 import dcas.desktop_client as desktop_client
@@ -73,6 +75,45 @@ class TestWebApp(unittest.TestCase):
         self.app.testing = True
         self.client = self.app.test_client()
 
+    def wallet_headers(self, private_key, address, method, path, body=""):
+        challenge = self.client.post(
+            "/api/wallet/challenge",
+            json={
+                "wallet_address": address,
+                "method": method,
+                "path": path,
+                "body": body,
+            },
+        )
+        self.assertEqual(challenge.status_code, 200, challenge.get_json())
+        message = challenge.get_json()["message"]
+        signature = Account.sign_message(
+            encode_defunct(text=message),
+            private_key=private_key,
+        ).signature.hex()
+        return {
+            "X-Wallet-Address": address,
+            "X-Wallet-Nonce": challenge.get_json()["nonce"],
+            "X-Wallet-Signature": signature,
+        }
+
+    def store_wallet_owned_file(self, address, content, filename):
+        manifest = self.app.extensions["dcas"]["network"].store_por_bytes(
+            content,
+            filename=filename,
+        )
+        cid = manifest["cid"]["cid"]
+        manifest["wallet_registration"] = {
+            "status": "confirmed",
+            "wallet_address": address,
+        }
+        manifest["blockchain"] = {"registered_by": address}
+        self.app.extensions["dcas"]["metadata"].store_manifest(manifest, owner=address)
+        self.assertTrue(
+            self.app.extensions["dcas"]["metadata"].update_manifest(manifest, owner=address)
+        )
+        return cid
+
     def tearDown(self):
         components = self.app.extensions["dcas"]
         components["metadata"].close()
@@ -101,7 +142,7 @@ class TestWebApp(unittest.TestCase):
         self.assertEqual(script.status_code, 200)
         self.assertIn(b"loadDashboard", script.data)
         self.assertIn(b"Delete file", script.data)
-        self.assertIn(b"method: \"DELETE\"", script.data)
+        self.assertIn(b"ownershipRequestOptions", script.data)
         self.assertNotIn(b"/api/spaces", script.data)
         self.assertIn(b"Check file hash", page.data)
         self.assertIn(b"/api/check-hash", script.data)
@@ -208,6 +249,199 @@ class TestWebApp(unittest.TestCase):
         self.assertEqual(deleted_folder.status_code, 200)
         self.assertEqual(self.client.get("/api/file/" + cid).status_code, 200)
         self.assertEqual(self.client.get("/api/folders").get_json()["count"], 0)
+
+    def test_wallet_owners_can_manage_only_their_files_and_folders(self):
+        self.app.config["DCAS_APP_TOKEN"] = "test-app-token"
+        first_account = Account.create()
+        second_account = Account.create()
+        first_wallet = first_account.address
+        second_wallet = second_account.address
+        first_cid = self.store_wallet_owned_file(
+            first_wallet,
+            b"file owned by the first wallet",
+            "first.txt",
+        )
+        second_cid = self.store_wallet_owned_file(
+            second_wallet,
+            b"file owned by the second wallet",
+            "second.txt",
+        )
+        legacy_manifest = self.app.extensions["dcas"]["network"].store_por_bytes(
+            b"legacy file without a verified wallet owner",
+            filename="legacy.txt",
+        )
+        legacy_cid = legacy_manifest["cid"]["cid"]
+        self.app.extensions["dcas"]["metadata"].store_manifest(legacy_manifest)
+        legacy_folder_id = "legacy-admin-folder"
+        self.app.extensions["dcas"]["metadata"].create_public_folder(
+            legacy_folder_id,
+            "Legacy folder",
+            "",
+        )
+
+        folder_path = "/api/folders"
+        folder_body = json.dumps(
+            {"name": "First wallet folder", "description": "Owned folder"},
+            separators=(",", ":"),
+        )
+        folder_headers = self.wallet_headers(
+            first_account.key,
+            first_wallet,
+            "POST",
+            folder_path,
+            folder_body,
+        )
+        created = self.client.post(
+            folder_path,
+            data=folder_body,
+            content_type="application/json",
+            headers=folder_headers,
+        )
+        self.assertEqual(created.status_code, 201, created.get_json())
+        folder_id = created.get_json()["folder_id"]
+        self.assertEqual(created.get_json()["owner"], first_wallet)
+        replayed = self.client.post(
+            folder_path,
+            data=folder_body,
+            content_type="application/json",
+            headers=folder_headers,
+        )
+        self.assertEqual(replayed.status_code, 401)
+
+        add_path = f"/api/folders/{folder_id}/files"
+        own_file_body = json.dumps({"cid": first_cid}, separators=(",", ":"))
+        added = self.client.post(
+            add_path,
+            data=own_file_body,
+            content_type="application/json",
+            headers=self.wallet_headers(
+                first_account.key,
+                first_wallet,
+                "POST",
+                add_path,
+                own_file_body,
+            ),
+        )
+        self.assertEqual(added.status_code, 201, added.get_json())
+
+        other_file_body = json.dumps({"cid": second_cid}, separators=(",", ":"))
+        denied_add = self.client.post(
+            add_path,
+            data=other_file_body,
+            content_type="application/json",
+            headers=self.wallet_headers(
+                first_account.key,
+                first_wallet,
+                "POST",
+                add_path,
+                other_file_body,
+            ),
+        )
+        self.assertEqual(denied_add.status_code, 403)
+
+        folder_delete_path = f"/api/folders/{folder_id}"
+        denied_folder_delete = self.client.delete(
+            folder_delete_path,
+            headers=self.wallet_headers(
+                second_account.key,
+                second_wallet,
+                "DELETE",
+                folder_delete_path,
+            ),
+        )
+        self.assertEqual(denied_folder_delete.status_code, 403)
+        deleted_folder = self.client.delete(
+            folder_delete_path,
+            headers=self.wallet_headers(
+                first_account.key,
+                first_wallet,
+                "DELETE",
+                folder_delete_path,
+            ),
+        )
+        self.assertEqual(deleted_folder.status_code, 200)
+        self.assertEqual(
+            self.client.get(
+                f"/api/file/{first_cid}",
+                headers={"X-App-Token": "test-app-token"},
+            ).status_code,
+            200,
+        )
+
+        file_delete_path = f"/api/file/{second_cid}"
+        denied_file_delete = self.client.delete(
+            file_delete_path,
+            headers=self.wallet_headers(
+                first_account.key,
+                first_wallet,
+                "DELETE",
+                file_delete_path,
+            ),
+        )
+        self.assertEqual(denied_file_delete.status_code, 403)
+
+        legacy_delete_path = f"/api/file/{legacy_cid}"
+        denied_legacy_delete = self.client.delete(
+            legacy_delete_path,
+            headers=self.wallet_headers(
+                first_account.key,
+                first_wallet,
+                "DELETE",
+                legacy_delete_path,
+            ),
+        )
+        self.assertEqual(denied_legacy_delete.status_code, 403)
+        legacy_folder_path = f"/api/folders/{legacy_folder_id}"
+        denied_legacy_folder_delete = self.client.delete(
+            legacy_folder_path,
+            headers=self.wallet_headers(
+                first_account.key,
+                first_wallet,
+                "DELETE",
+                legacy_folder_path,
+            ),
+        )
+        self.assertEqual(denied_legacy_folder_delete.status_code, 403)
+        admin_delete_without_invite = self.client.delete(
+            legacy_delete_path,
+            headers={"X-Admin-Token": "test-admin-token"},
+        )
+        self.assertEqual(admin_delete_without_invite.status_code, 401)
+        admin_delete = self.client.delete(
+            legacy_delete_path,
+            headers={
+                "X-Admin-Token": "test-admin-token",
+                "X-App-Token": "test-app-token",
+            },
+        )
+        self.assertEqual(admin_delete.status_code, 200)
+        admin_delete_legacy_folder = self.client.delete(
+            legacy_folder_path,
+            headers={
+                "X-Admin-Token": "test-admin-token",
+                "X-App-Token": "test-app-token",
+            },
+        )
+        self.assertEqual(admin_delete_legacy_folder.status_code, 200)
+
+        owner_delete = self.client.delete(
+            f"/api/file/{first_cid}",
+            headers=self.wallet_headers(
+                first_account.key,
+                first_wallet,
+                "DELETE",
+                f"/api/file/{first_cid}",
+            ),
+        )
+        self.assertEqual(owner_delete.status_code, 200)
+        admin_delete_other = self.client.delete(
+            file_delete_path,
+            headers={
+                "X-Admin-Token": "test-admin-token",
+                "X-App-Token": "test-app-token",
+            },
+        )
+        self.assertEqual(admin_delete_other.status_code, 200)
 
     def test_admin_status_reports_authorization_without_exposing_token(self):
         missing_token = self.client.get("/api/admin/status")
@@ -646,7 +880,8 @@ class TestWebApp(unittest.TestCase):
         self.assertEqual(details.get_json()["owner"], "tester")
 
     def test_wallet_upload_prepare_confirm_flow_is_visible_after_verified_confirmation(self):
-        wallet = "0x" + "12" * 20
+        wallet_account = Account.create()
+        wallet = wallet_account.address
 
         class FakeRegistry:
             signer_available = False
@@ -758,6 +993,17 @@ class TestWebApp(unittest.TestCase):
         manifest = self.app.extensions["dcas"]["metadata"].get_manifest(cid)
         self.assertEqual(manifest["owner"], wallet)
         self.assertEqual(manifest["blockchain"]["tx_hash"], "0x" + "22" * 32)
+        delete_path = f"/api/file/{cid}"
+        deleted = self.client.delete(
+            delete_path,
+            headers=self.wallet_headers(
+                wallet_account.key,
+                wallet,
+                "DELETE",
+                delete_path,
+            ),
+        )
+        self.assertEqual(deleted.status_code, 200, deleted.get_json())
 
     def test_wallet_confirmation_uses_write_rate_limit(self):
         wallet = "0x" + "12" * 20

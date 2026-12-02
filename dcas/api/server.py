@@ -26,9 +26,11 @@ Endpoints:
 """
 
 import io
+import hashlib
 import os
 import json
 import hmac
+import re
 import secrets
 import ipaddress
 import sqlite3
@@ -39,9 +41,11 @@ from collections import defaultdict
 from functools import wraps
 
 from flask import Flask, jsonify, render_template, request, send_file
+from eth_account.messages import encode_defunct
+from eth_utils.exceptions import ValidationError
 from pymongo.errors import PyMongoError
 from werkzeug.exceptions import RequestEntityTooLarge
-from web3 import Web3
+from web3 import Account, Web3
 
 from ..storage.network import StorageNetwork
 from ..verifier.verifier import IntegrityVerifier
@@ -65,6 +69,8 @@ RATE_GROUP_BY_ENDPOINT = {
     "add_file_to_public_folder": "write",
     "remove_file_from_public_folder": "write",
     "delete_public_folder": "write",
+    "delete_file": "write",
+    "wallet_challenge": "write",
     "upload_file": "write",
     "upload_text": "write",
     "confirm_wallet_registration": "write",
@@ -156,6 +162,8 @@ def create_app(
     rate_buckets: defaultdict[tuple[str, str], list[float]] = defaultdict(list)
     rate_limit_lock = threading.Lock()
     quota_lock = threading.Lock()
+    wallet_challenges: dict[str, dict] = {}
+    wallet_challenge_lock = threading.Lock()
     app.extensions["dcas_rate_limit_buckets"] = rate_buckets
 
     def is_public_wallet_request() -> bool:
@@ -163,8 +171,24 @@ def create_app(
             "network_status",
             "blockchain_status",
             "confirm_wallet_registration",
+            "wallet_challenge",
         }:
             return True
+        if request.endpoint in {
+            "create_public_folder",
+            "add_file_to_public_folder",
+            "remove_file_from_public_folder",
+            "delete_public_folder",
+            "delete_file",
+        }:
+            return all(
+                request.headers.get(header)
+                for header in (
+                    "X-Wallet-Address",
+                    "X-Wallet-Nonce",
+                    "X-Wallet-Signature",
+                )
+            )
         if request.endpoint == "upload_file":
             return request.form.get("registration_mode") == "wallet"
         if request.endpoint == "upload_text":
@@ -379,6 +403,132 @@ def create_app(
         if not admin_token_values() and not request.headers.get("X-Access-Token"):
             return jsonify({"error": "Authorization is required."}), 401
         return jsonify({"error": "The supplied authorization is invalid or insufficient."}), 403
+
+    def valid_wallet_target(method: str, path: str) -> bool:
+        if "?" in path or "#" in path:
+            return False
+        if method == "POST" and path == "/api/folders":
+            return True
+        if method == "DELETE" and re.fullmatch(r"/api/file/[^/]+", path):
+            return True
+        if method == "DELETE" and re.fullmatch(r"/api/folders/[^/]+", path):
+            return True
+        if method == "POST" and re.fullmatch(r"/api/folders/[^/]+/files", path):
+            return True
+        return method == "DELETE" and re.fullmatch(
+            r"/api/folders/[^/]+/files/[^/]+",
+            path,
+        ) is not None
+
+    def wallet_action_message(
+        origin: str,
+        address: str,
+        method: str,
+        path: str,
+        body_digest: str,
+        nonce: str,
+        expires_at: int,
+    ) -> str:
+        return (
+            "DCAS wallet authorization\n"
+            f"Origin: {origin}\n"
+            f"Wallet: {address}\n"
+            f"Action: {method} {path}\n"
+            f"Body SHA-256: {body_digest}\n"
+            f"Nonce: {nonce}\n"
+            f"Expires: {expires_at}"
+        )
+
+    def signed_wallet_address():
+        address = request.headers.get("X-Wallet-Address", "").strip()
+        nonce = request.headers.get("X-Wallet-Nonce", "").strip()
+        signature = request.headers.get("X-Wallet-Signature", "").strip()
+        if not Web3.is_address(address) or not nonce or not signature:
+            return None, (jsonify({"error": "A valid wallet signature is required."}), 401)
+
+        with wallet_challenge_lock:
+            challenge = wallet_challenges.get(nonce)
+        if challenge is None or challenge["expires_at"] < int(time.time()):
+            return None, (jsonify({"error": "Wallet authorization expired. Please retry."}), 401)
+
+        body_digest = hashlib.sha256(request.get_data(cache=True)).hexdigest()
+        if (
+            challenge["method"] != request.method
+            or challenge["path"] != request.path
+            or challenge["body_digest"] != body_digest
+            or challenge["address"].lower() != address.lower()
+        ):
+            return None, (jsonify({"error": "Wallet authorization does not match this request."}), 403)
+
+        message = wallet_action_message(
+            challenge["origin"],
+            challenge["address"],
+            challenge["method"],
+            challenge["path"],
+            challenge["body_digest"],
+            nonce,
+            challenge["expires_at"],
+        )
+        try:
+            recovered_address = Account.recover_message(
+                encode_defunct(text=message),
+                signature=signature,
+            )
+        except (TypeError, ValueError, ValidationError):
+            return None, (jsonify({"error": "Wallet signature is invalid."}), 401)
+        if recovered_address.lower() != address.lower():
+            return None, (jsonify({"error": "Wallet signature does not match the supplied address."}), 403)
+
+        with wallet_challenge_lock:
+            if wallet_challenges.get(nonce) != challenge:
+                return None, (jsonify({"error": "Wallet authorization was already used."}), 401)
+            del wallet_challenges[nonce]
+        return Web3.to_checksum_address(address), None
+
+    def wallet_owner_of_file(cid: str) -> str | None:
+        manifest = metadata.get_manifest(cid)
+        if not isinstance(manifest, dict):
+            return None
+        registration = manifest.get("wallet_registration")
+        blockchain = manifest.get("blockchain")
+        if (
+            not isinstance(registration, dict)
+            or registration.get("status") != "confirmed"
+            or not isinstance(blockchain, dict)
+        ):
+            return None
+        owner = registration.get("wallet_address")
+        registered_by = blockchain.get("registered_by")
+        if (
+            not isinstance(owner, str)
+            or not Web3.is_address(owner)
+            or not isinstance(registered_by, str)
+            or not Web3.is_address(registered_by)
+            or owner.lower() != registered_by.lower()
+        ):
+            return None
+        return Web3.to_checksum_address(owner)
+
+    def public_file_info(file_info: dict) -> dict:
+        wallet_owner = wallet_owner_of_file(file_info["cid"])
+        return {**file_info, "wallet_owner": wallet_owner}
+
+    def require_wallet_owner(expected_owner: str | None):
+        if is_admin_authorized():
+            return None, None
+        wallet_address, error = signed_wallet_address()
+        if error:
+            return None, error
+        if (
+            expected_owner is None
+            or not Web3.is_address(expected_owner)
+            or wallet_address.lower() != expected_owner.lower()
+        ):
+            return None, (
+                jsonify({"error": "Only the owner or Admin Mode can manage this item."}),
+                403,
+            )
+        return wallet_address, None
 
     def is_access_authorized() -> bool:
         configured_token = app.config["DCAS_ACCESS_TOKEN"]
@@ -622,6 +772,60 @@ def create_app(
             response["blockchain"] = result
 
     # ── Upload ──────────────────────────────────────────────────────
+
+    @app.route("/api/wallet/challenge", methods=["POST"])
+    def wallet_challenge():
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            return jsonify({"error": "A JSON request body is required."}), 400
+        address = data.get("wallet_address")
+        method = data.get("method")
+        path = data.get("path")
+        body = data.get("body")
+        if (
+            not isinstance(address, str)
+            or not Web3.is_address(address)
+            or not isinstance(method, str)
+            or not isinstance(path, str)
+            or not isinstance(body, str)
+        ):
+            return jsonify({"error": "Invalid wallet authorization details."}), 400
+        if len(path) > 512 or len(body.encode("utf-8")) > 65536:
+            return jsonify({"error": "Wallet authorization request is too large."}), 400
+        if not valid_wallet_target(method, path):
+            return jsonify({"error": "This wallet action is not supported."}), 400
+
+        address = Web3.to_checksum_address(address)
+        expires_at = int(time.time()) + 180
+        nonce = secrets.token_urlsafe(24)
+        origin = request.host_url.rstrip("/")
+        body_digest = hashlib.sha256(body.encode("utf-8")).hexdigest()
+        challenge = {
+            "address": address,
+            "method": method,
+            "path": path,
+            "body_digest": body_digest,
+            "origin": origin,
+            "expires_at": expires_at,
+        }
+        with wallet_challenge_lock:
+            for existing_nonce, existing in list(wallet_challenges.items()):
+                if existing["expires_at"] < int(time.time()):
+                    del wallet_challenges[existing_nonce]
+            if len(wallet_challenges) >= 10000:
+                return jsonify({"error": "Wallet authorization is busy. Please retry shortly."}), 503
+            wallet_challenges[nonce] = challenge
+
+        message = wallet_action_message(
+            origin,
+            address,
+            method,
+            path,
+            body_digest,
+            nonce,
+            expires_at,
+        )
+        return jsonify({"nonce": nonce, "message": message, "expires_at": expires_at})
 
     @app.route("/api/upload", methods=["POST"])
     @serialize_quota_upload
@@ -920,6 +1124,7 @@ def create_app(
         owner = request.args.get("owner")
         files = metadata.list_files(owner=owner)
         files = [file for file in files if not is_wallet_registration_pending(file["cid"])]
+        files = [public_file_info(file) for file in files]
         return jsonify({"files": files, "count": len(files)})
 
     @app.route("/api/folders", methods=["GET"])
@@ -929,7 +1134,7 @@ def create_app(
         folders = []
         for folder in metadata.list_public_folders():
             files = [
-                file
+                public_file_info(file)
                 for file in metadata.list_public_folder_files(folder["folder_id"])
                 if not is_wallet_registration_pending(file["cid"])
             ]
@@ -955,8 +1160,6 @@ def create_app(
 
     @app.route("/api/folders", methods=["POST"])
     def create_public_folder():
-        if not is_admin_authorized():
-            return authorization_error()
         data = request.get_json(silent=True)
         if not isinstance(data, dict) or not isinstance(data.get("name"), str):
             return jsonify({"error": "A folder name is required."}), 400
@@ -967,30 +1170,44 @@ def create_app(
         if not isinstance(description, str) or len(description) > 500:
             return jsonify({"error": "Folder description must be at most 500 characters."}), 400
 
+        if is_admin_authorized():
+            owner = None
+        else:
+            owner, error = signed_wallet_address()
+            if error:
+                return error
+
         folder_id = secrets.token_urlsafe(12)
-        metadata.create_public_folder(folder_id, name, description.strip())
+        metadata.create_public_folder(folder_id, name, description.strip(), owner)
         metadata.log_event("PUBLIC_FOLDER_CREATE", details="Public folder created")
         return jsonify({
             "folder_id": folder_id,
             "name": name,
             "description": description.strip(),
+            "owner": owner,
             "created_at": metadata.get_public_folder(folder_id)["created_at"],
         }), 201
 
     @app.route("/api/folders/<folder_id>/files", methods=["POST"])
     def add_file_to_public_folder(folder_id):
-        if not is_admin_authorized():
-            return authorization_error()
         data = request.get_json(silent=True)
         cid = data.get("cid") if isinstance(data, dict) else None
         if not isinstance(cid, str) or not cid.strip():
             return jsonify({"error": "A file CID is required."}), 400
         cid = cid.strip()
-        if metadata.get_public_folder(folder_id) is None:
+        folder = metadata.get_public_folder(folder_id)
+        if folder is None:
             return jsonify({"error": "Public folder not found."}), 404
         file_info = metadata.get_file_info(cid)
         if file_info is None or file_info.get("space_id"):
             return jsonify({"error": "Public file not found."}), 404
+        if not is_admin_authorized():
+            wallet_address, error = require_wallet_owner(folder.get("owner"))
+            if error:
+                return error
+            file_owner = wallet_owner_of_file(cid)
+            if file_owner is None or file_owner.lower() != wallet_address.lower():
+                return jsonify({"error": "You can only add your own registered files to your folders."}), 403
         if not metadata.add_file_to_public_folder(folder_id, cid):
             return jsonify({"error": "File is already in this folder."}), 409
         metadata.log_event("PUBLIC_FOLDER_FILE_ADD", cid, details="File added to a public folder")
@@ -998,8 +1215,12 @@ def create_app(
 
     @app.route("/api/folders/<folder_id>/files/<cid>", methods=["DELETE"])
     def remove_file_from_public_folder(folder_id, cid):
-        if not is_admin_authorized():
-            return authorization_error()
+        folder = metadata.get_public_folder(folder_id)
+        if folder is None:
+            return jsonify({"error": "Public folder not found."}), 404
+        _wallet_address, error = require_wallet_owner(folder.get("owner"))
+        if error:
+            return error
         if not metadata.remove_file_from_public_folder(folder_id, cid):
             return jsonify({"error": "Folder file not found."}), 404
         metadata.log_event("PUBLIC_FOLDER_FILE_REMOVE", cid, details="File removed from a public folder")
@@ -1007,8 +1228,12 @@ def create_app(
 
     @app.route("/api/folders/<folder_id>", methods=["DELETE"])
     def delete_public_folder(folder_id):
-        if not is_admin_authorized():
-            return authorization_error()
+        folder = metadata.get_public_folder(folder_id)
+        if folder is None:
+            return jsonify({"error": "Public folder not found."}), 404
+        _wallet_address, error = require_wallet_owner(folder.get("owner"))
+        if error:
+            return error
         if not metadata.delete_public_folder(folder_id):
             return jsonify({"error": "Public folder not found."}), 404
         metadata.log_event("PUBLIC_FOLDER_DELETE", details="Public folder deleted")
@@ -1340,11 +1565,12 @@ def create_app(
         info = metadata.get_file_info(cid)
         if info is None:
             return jsonify({"error": "File not found"}), 404
-        if not is_admin_authorized():
-            return authorization_error()
         manifest = metadata.get_manifest(cid)
         if manifest is None:
             return jsonify({"error": "File not found"}), 404
+        _wallet_address, error = require_wallet_owner(wallet_owner_of_file(cid))
+        if error:
+            return error
 
         success = metadata.delete_file(cid)
         if not success:

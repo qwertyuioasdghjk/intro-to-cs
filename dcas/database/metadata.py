@@ -83,9 +83,13 @@ class MetadataStore:
                 folder_id    TEXT PRIMARY KEY,
                 name         TEXT NOT NULL,
                 description  TEXT NOT NULL DEFAULT '',
+                owner        TEXT,
                 created_at   TEXT NOT NULL
             )
         """)
+        folder_columns = {row["name"] for row in cursor.execute("PRAGMA table_info(public_folders)")}
+        if "owner" not in folder_columns:
+            cursor.execute("ALTER TABLE public_folders ADD COLUMN owner TEXT")
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS public_folder_files (
                 folder_id   TEXT NOT NULL,
@@ -363,20 +367,21 @@ class MetadataStore:
         folder_id: str,
         name: str,
         description: str,
+        owner: str | None = None,
     ) -> None:
         self.conn.execute(
             """
-            INSERT INTO public_folders (folder_id, name, description, created_at)
-            VALUES (?, ?, ?, ?)
+            INSERT INTO public_folders (folder_id, name, description, owner, created_at)
+            VALUES (?, ?, ?, ?, ?)
             """,
-            (folder_id, name, description, datetime.now(timezone.utc).isoformat()),
+            (folder_id, name, description, owner, datetime.now(timezone.utc).isoformat()),
         )
         self.conn.commit()
 
     def get_public_folder(self, folder_id: str) -> Optional[dict]:
         row = self.conn.execute(
             """
-            SELECT folder_id, name, description, created_at
+            SELECT folder_id, name, description, owner, created_at
             FROM public_folders WHERE folder_id = ?
             """,
             (folder_id,),
@@ -386,7 +391,7 @@ class MetadataStore:
     def list_public_folders(self) -> list[dict]:
         rows = self.conn.execute(
             """
-            SELECT folder_id, name, description, created_at
+            SELECT folder_id, name, description, owner, created_at
             FROM public_folders ORDER BY created_at DESC
             """
         ).fetchall()

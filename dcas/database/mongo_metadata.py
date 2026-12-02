@@ -218,11 +218,13 @@ class MongoMetadataStore:
         folder_id: str,
         name: str,
         description: str,
+        owner: str | None = None,
     ) -> None:
         self.public_folders.insert_one({
             "folder_id": folder_id,
             "name": name,
             "description": description,
+            "owner": owner,
             "created_at": datetime.now(timezone.utc).isoformat(),
         })
 

@@ -39,6 +39,7 @@ class MetadataStoreProtocol(Protocol):
         folder_id: str,
         name: str,
         description: str,
+        owner: str | None = None,
     ) -> None: ...
 
     def get_public_folder(self, folder_id: str) -> dict | None: ...

@@ -71,6 +71,14 @@ Public files are intended to be visible to visitors. Do not upload sensitive dat
 
 Wallet uploads are staged first and remain out of the public listing until the blockchain transaction is confirmed. Admin upload behavior depends on the deployment configuration. Without a configured registry, an authorized Admin may still store files, but those uploads do not get an on-chain record.
 
+### Manage your files and folders
+
+- Connect the wallet that registered a file to delete that file. DCAS asks the wallet to sign a one-time authorization message; this is not a blockchain transaction and does not cost gas.
+- A connected wallet can create folders, add its own registered files to its folders, and remove or delete its own folders. Deleting a folder does not delete its files.
+- Wallet ownership is checked by the server. A wallet cannot delete another wallet's files or folders, or add another wallet's files to its folders. Admin Mode can manage any public file or folder.
+- Files without a confirmed wallet registration and older folders without a recorded wallet owner are Admin-only to delete.
+- Deleting a file removes it from DCAS storage, but its public blockchain registration record cannot be removed by this action.
+
 ## What the blockchain does
 
 When enabled, the EVM registry records a hash derived from the DCAS manifest CID, the file's content hash and Merkle root, the registering wallet address, a timestamp, and optionally an IPFS CID.
@@ -109,6 +117,7 @@ For meaningful resilience, operate independent storage/IPFS peers, protect and b
 
 ## More details
 
+- [INSTALLATION_GUIDE.md](./INSTALLATION_GUIDE.md) — Windows setup for Python, Kubo, Foundry/Anvil, and MetaMask.
 - [ARCHITECTURE.md](./ARCHITECTURE.md) — components, technologies, workflow, and architecture limits.
 - [BLOCKCHAIN_REGISTRY.md](./BLOCKCHAIN_REGISTRY.md) — contract behavior, registration modes, and local wallet testing.
 - [DECENTRALIZED_STORAGE.md](./DECENTRALIZED_STORAGE.md) — Kubo/IPFS setup and operator guidance.
