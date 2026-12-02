@@ -112,7 +112,9 @@ $env:DCAS_BLOCKCHAIN_CONTRACT_ADDRESS = "0x5FbDB2315678afecb367f032d93F642f64180
 python -m dcas.run_server --port 5001
 ```
 
-If your deployment printed a different contract address, use that value instead. Confirm the app reports the registry as enabled at `http://127.0.0.1:5001/api/blockchain/status`. If `DCAS_APP_TOKEN` is configured, the dashboard may still request an app invite for invite-protected features; wallet status, staging, and confirmation use the public wallet flow.
+`--port` selects the DCAS dashboard and API port, not the blockchain RPC port. You can replace `5001` with any available port, for example `--port 5002`, if 5001 is already in use. Open the dashboard at `http://127.0.0.1:<port>` and check registry status at `http://127.0.0.1:<port>/api/blockchain/status`, replacing `<port>` with the number you chose. Keep the RPC URL set to `http://127.0.0.1:8545`; changing the DCAS port does not start Anvil or configure a registry. The environment variables above must be set in the same PowerShell window where you start DCAS.
+
+If your deployment printed a different contract address, use that value instead. If `DCAS_APP_TOKEN` is configured, the dashboard may still request an app invite for invite-protected features; wallet status, staging, and confirmation use the public wallet flow.
 
 ### 4. Add Anvil to MetaMask
 
