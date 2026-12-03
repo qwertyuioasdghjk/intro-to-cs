@@ -46,7 +46,7 @@ By default, the dashboard is at `http://127.0.0.1:5000`. If that port is already
 python -m dcas.run_server --port 5001
 ```
 
-Use the URL matching the port you started. If the operator has enabled `DCAS_APP_TOKEN`, the dashboard may ask for an app invite code for protected API features. Browsing and registration do not require a wallet unless you want to register an upload on-chain.
+Use the URL matching the port you started. If the operator has enabled `DCAS_APP_TOKEN`, the dashboard may ask for an app invite code for protected API features. Browsing does not require a wallet. Regular wallet-owned public uploads require a configured blockchain registry and a connected wallet; Admin uploads use a separate path.
 
 ## Use the dashboard
 
@@ -65,7 +65,7 @@ Public files are intended to be visible to visitors. Do not upload sensitive dat
 1. Open **Upload a file** and choose or drop a file, or enter text under **Save a note**.
 2. Keep the upload public if it should appear in the Public Library.
 3. Follow the dashboard prompt:
-   - With a configured blockchain registry, connect a wallet on the displayed chain and approve the registration transaction; or
+   - For a regular wallet-owned upload, connect a wallet on the configured chain and approve the registration transaction; the server must have a blockchain registry configured; or
    - Unlock Admin Mode if your deployment permits the Admin upload path.
 4. After a wallet registration is confirmed, the file appears in **Public files** with the registering wallet address in the **OWNER** column.
 

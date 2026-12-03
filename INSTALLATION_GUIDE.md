@@ -1,6 +1,6 @@
 # DCAS Installation Guide (Windows)
 
-This guide covers the tools you may need to run DCAS on Windows. The core dashboard needs Python and the packages in `requirements.txt`. Kubo/IPFS, Foundry/Anvil, and MetaMask are optional tools for their respective integrations.
+This guide covers the tools you may need to run DCAS on Windows. The core dashboard needs Python and the packages in `requirements.txt`. Kubo/IPFS is optional. For regular, wallet-owned public uploads (not Admin uploads), a blockchain registry and a connected browser wallet are required. Anvil is the local testing option; it is not required when using another configured EVM network.
 
 ## What to install
 
@@ -9,11 +9,20 @@ This guide covers the tools you may need to run DCAS on Windows. The core dashbo
 | Python 3.11–3.13 | Yes | Running the Flask API and storage network. Python 3.13 is used by this project environment. |
 | DCAS Python packages | Yes | Installed from `requirements.txt`. |
 | Kubo (`ipfs`) | Optional | Pinning encrypted file envelopes to IPFS. |
-| Foundry (`forge`, `anvil`) | Optional | Deploying/testing the EVM registry and running a local test chain. |
-| MetaMask | Optional | Signing wallet registrations in the browser. |
+| Foundry (`forge`, `anvil`) | Optional for basic/Admin use; needed for the local registry setup in this guide | `forge` deploys the registry; `anvil` runs the local test chain. |
+| MetaMask or another supported browser wallet | Required for regular wallet-owned public uploads; optional for browsing/Admin-only use | Signing file registrations on the configured EVM chain. |
 | Git | Optional | Cloning the project or using some Foundry commands. It is not needed if you already have the project files. |
 
 You do not need Node.js to run the DCAS dashboard.
+
+## Which setup do I need?
+
+- **Browse, download, or use Admin Mode:** the blockchain registry is not required. Kubo is also optional.
+- **Upload a public file as a regular wallet owner:** the server must have a blockchain RPC URL, chain ID, and deployed DCAS registry contract configured. Connect a browser wallet on that chain and approve the registration transaction. Until it is confirmed, the upload remains staged and hidden from Public Files.
+- **Test wallet-owned uploads on one computer:** use Anvil for the local chain, deploy the contract with Foundry's `forge`, and connect MetaMask (or another supported browser wallet). Kubo is optional.
+- **Use a non-local EVM network:** configure the server to use that network's RPC and deployed registry, then connect a wallet on the same chain. Anvil is not needed. Never use Anvil's default development key on a public network.
+
+Admin uploads follow a separate authorization path and can be stored without an on-chain user-owner record, subject to the server's configuration.
 
 ## 1. Install Python and DCAS packages
 
@@ -132,6 +141,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\setup-dcas.ps1
 ```
 
 Run the first command to preview the setup. If the plan looks correct, run the second command. Do not type the PowerShell prompt characters (such as `PS>` or `>>`).
+
+For example, if the project folder is `D:\Code\Project-blockchain\intro_to_cs_1\intro-to-cs`, enter that path when PowerShell asks for it. If you placed the project somewhere else, enter that folder's path instead.
 
 The script starts Anvil if needed, deploys the contract, updates the blockchain settings in `.env` without replacing existing tokens, and launches `Start-DCAS-Host.bat` by default. It requires Foundry and, when host launch is enabled, `cloudflared`. Stop an already running host before setup so it can load the updated `.env`.
 
