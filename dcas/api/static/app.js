@@ -40,6 +40,7 @@ let walletAddress = "";
 let walletChainId = null;
 let dashboardLoaded = false;
 let appAuthRejected = false;
+let appInviteValidated = false;
 const injectedWallets = new Map();
 const walletProvidersWithListeners = new WeakSet();
 
@@ -70,7 +71,7 @@ async function api(path, options = {}) {
   const { responseType, ...fetchOptions } = requestOptions;
   const headers = new Headers(requestOptions.headers || {});
   if (APP_TOKEN_REQUIRED && !publicWalletRequest) {
-    if (appAuthRejected) throw new Error("The app invite code was rejected. Reload the page to try again.");
+    if (appAuthRejected) throw new Error("The app invite code was rejected. Refresh the dashboard to try again.");
     let token = window.sessionStorage.getItem(APP_SESSION_KEY);
     if (!token) {
       token = window.prompt("Enter the DCAS app invite code.")?.trim() || "";
@@ -86,6 +87,7 @@ async function api(path, options = {}) {
     if (response.status === 401 && payload?.error === "A valid app invite code is required.") {
       window.sessionStorage.removeItem(APP_SESSION_KEY);
       appAuthRejected = true;
+      appInviteValidated = false;
     }
     throw new Error(payload?.error || payload?.message || `Request failed (${response.status})`);
   }
@@ -238,10 +240,34 @@ function needsAppInvite() {
   return APP_TOKEN_REQUIRED && !window.sessionStorage.getItem(APP_SESSION_KEY);
 }
 
+async function requestAppInvite() {
+  if (!APP_TOKEN_REQUIRED || appInviteValidated) return true;
+  while (true) {
+    let token = window.sessionStorage.getItem(APP_SESSION_KEY);
+    if (!token) {
+      token = window.prompt("Enter the DCAS app invite code.")?.trim() || "";
+      if (!token) return false;
+      window.sessionStorage.setItem(APP_SESSION_KEY, token);
+    }
+
+    appAuthRejected = false;
+    try {
+      await api("/api/overview");
+      appInviteValidated = true;
+      return true;
+    } catch (error) {
+      if (error.message !== "A valid app invite code is required.") throw error;
+      window.sessionStorage.removeItem(APP_SESSION_KEY);
+      appAuthRejected = false;
+      window.alert("That app invite code was not accepted. Please try again.");
+    }
+  }
+}
+
 function appInviteMessage() {
   return appAuthRejected
-    ? "The app invite code was rejected. Reload the page to try again."
-    : "Select Refresh dashboard to enter the app invite code and browse this content.";
+    ? "The app invite code was rejected. Select Refresh dashboard to try again."
+    : "An app invite code is required. Select Refresh dashboard to enter it and browse this content.";
 }
 
 function walletAddressLabel(address) {
@@ -1197,6 +1223,9 @@ function applyActiveNav(nav) {
 
 async function loadDashboard(requestInvite = false) {
   if (refreshInProgress) return;
+  if (requestInvite && !(await requestAppInvite())) {
+    requestInvite = false;
+  }
   refreshInProgress = true;
   try {
     if (needsAppInvite() && !requestInvite) {
@@ -1783,6 +1812,6 @@ applyTheme(window.localStorage.getItem(THEME_STORAGE_KEY) || "light");
 applyActiveNav("home");
 Promise.all([initializeAdminMode(), loadBlockchainStatus()]).finally(() => {
   renderWalletState();
-  loadDashboard();
+  loadDashboard(true);
   window.setInterval(loadDashboard, 30000);
 });

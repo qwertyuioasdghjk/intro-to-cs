@@ -46,7 +46,7 @@ By default, the dashboard is at `http://127.0.0.1:5000`. If that port is already
 python -m dcas.run_server --port 5001
 ```
 
-Use the URL matching the port you started. If the operator has enabled `DCAS_APP_TOKEN`, the dashboard may ask for an app invite code for protected API features. Browsing does not require a wallet. Regular wallet-owned public uploads require a configured blockchain registry and a connected wallet; Admin uploads use a separate path.
+Use the URL matching the port you started. If the operator has enabled `DCAS_APP_TOKEN`, the dashboard asks for the app invite code when it first loads and checks it before loading protected content. If the code is rejected, the dashboard clears it, explains the rejection, and prompts again until a valid code is entered or you cancel. If you cancel, select **Refresh dashboard** to try again. A valid code is kept in that browser tab's session storage and sent with protected requests, so you do not need to enter it again for each action in that tab. Browsing does not require a wallet. Regular wallet-owned public uploads require a configured blockchain registry and a connected wallet; Admin uploads use a separate path.
 
 ## Use the dashboard
 
