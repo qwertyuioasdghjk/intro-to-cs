@@ -343,6 +343,7 @@ $envValues = [ordered]@{
     DCAS_BLOCKCHAIN_RPC_URL = [string]$config.rpc_url
     DCAS_BLOCKCHAIN_CHAIN_ID = [string]$config.chain_id
     DCAS_BLOCKCHAIN_CONTRACT_ADDRESS = $contractAddress
+    DCAS_BLOCKCHAIN_PRIVATE_KEY = [string]$config.deployer_private_key
     DCAS_HOST_PORT = [string]$hostPort
     DCAS_IPFS_API_URL = $ipfsApiUrl
 }

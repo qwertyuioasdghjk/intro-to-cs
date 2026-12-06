@@ -90,6 +90,20 @@ The project uses both a regular browser dashboard and `DCAS.exe`:
 - **`DCAS.exe`** is a desktop shell around the dashboard, not a separate blockchain client. It forwards the dashboard's HTTP requests through a local loopback proxy, which adds the app invite header before forwarding them to the configured DCAS server.
 - The **wallet provider sends and signs the transaction**; neither `DCAS.exe` nor the Flask API signs on behalf of a regular user. The API verifies the resulting transaction and registry record. Wallet uploads through `DCAS.exe` work only if its selected webview or browser exposes an injected wallet provider; otherwise, use a regular browser with a supported wallet extension.
 
+## Admin Mode
+
+Admin Mode is a privileged server-authorized session, unlocked with the configured `DCAS_ADMIN_TOKEN`. The API validates the token; the browser's Admin Mode indicator is not itself the security boundary. The app invite code (`DCAS_APP_TOKEN`), if enabled, is a separate access requirement and does not grant Admin privileges.
+
+An authorized Admin can manage public-library files and folders regardless of wallet ownership, and can use the Admin upload path. Admin uploads are **public files**, not private uploads, and remain subject to the configured per-file size, storage quota, and storage-node availability limits.
+
+The Admin upload path depends on the blockchain configuration:
+
+- If no registry is configured, DCAS stores the upload without an on-chain registration. The OWNER column shows the optional owner label from the upload form, defaulting to `system`.
+- If a registry is configured, the server needs `DCAS_BLOCKCHAIN_PRIVATE_KEY` to relay and pay for the registration transaction. The on-chain owner and OWNER column then show that signing account's address, not the Admin username.
+- If a compatible wallet is connected on the configured chain, the dashboard chooses the wallet-signed upload path; that wallet must approve the registration transaction.
+
+Keep the Admin token and any server signing key private. Admin Mode is an application permission, not an EVM contract role or proof of a user's real-world identity.
+
 ## Public file upload
 
 1. The browser sends the file and its registration mode to the Flask API.
@@ -100,6 +114,14 @@ The project uses both a regular browser dashboard and `DCAS.exe`:
 6. With an unlocked Admin session, the server can instead submit the registration using its configured signing key. This optional Admin-relayed path does not replace user-signed registration.
 
 Files staged for a wallet are not listed in the Public Library until their registration is confirmed. Shared/private data is not published to IPFS or registered on-chain by these upload flows.
+
+### What appears in the OWNER column?
+
+- **Wallet-signed registration:** after confirmation, the OWNER value is the connected wallet address that submitted the transaction.
+- **Admin-signed registry registration:** when the registry is enabled and no connected wallet is being used for the upload, the OWNER value is the server signer address from `DCAS_BLOCKCHAIN_PRIVATE_KEY`, not the Admin username.
+- **Admin upload without a registry:** there is no on-chain owner record. The OWNER column displays the optional label entered in the upload form, defaulting to `system`.
+
+The form's owner label is not used as proof of blockchain ownership. When a wallet or server signer registers the file, the verified transaction sender is recorded as its owner.
 
 ## What the blockchain provides
 
@@ -128,6 +150,19 @@ Optional integrations:
 - Set `DCAS_BLOCKCHAIN_PRIVATE_KEY` only when enabling the optional server-signed Admin fallback. Keep it outside source control and restrict access to it.
 
 For local browser-wallet testing, Anvil can provide an EVM RPC at `http://127.0.0.1:8545` with chain ID `31337`. Its test ETH has no real-world value, and stopping Anvil resets the local chain, including deployed contracts and registrations. Never use Anvil's publicly known test keys with real funds or on a public network. See [BLOCKCHAIN_REGISTRY.md](./BLOCKCHAIN_REGISTRY.md) for the setup steps.
+
+### Automate local registry setup (Windows)
+
+From PowerShell, run the setup script in the project folder. Preview its configuration first, then run it to apply the setup:
+
+```powershell
+$projectPath = Read-Host "Enter the full path to your DCAS project folder"
+Set-Location -LiteralPath $projectPath
+powershell -NoProfile -ExecutionPolicy Bypass -File .\setup-dcas.ps1 -WhatIf
+powershell -NoProfile -ExecutionPolicy Bypass -File .\setup-dcas.ps1
+```
+
+The script starts local Anvil if needed, deploys a new registry contract, updates blockchain and IPFS settings in `.env` while preserving unrelated entries, and launches the DCAS host and Cloudflare Tunnel when enabled in `dcas-setup.json`. A real run always deploys a new contract; stopping Anvil resets its temporary chain and registrations. The script requires Foundry, and `cloudflared` when host launch is enabled. Keep the default Anvil key restricted to local testing. For detailed steps and wallet setup, see [INSTALLATION_GUIDE.md](./INSTALLATION_GUIDE.md#automate-local-registry-setup-windows).
 
 Storage encryption and PoR keys must be backed up securely. Losing the storage encryption key makes stored ciphertext unavailable; losing PoR key material can prevent storage operations. Keep backups encrypted and separate from the server.
 
